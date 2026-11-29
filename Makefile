@@ -1,13 +1,25 @@
-CC = gcc
-CFLAGS = -std=c11 -Wall -Wextra -pedantic -Iinclude
-TARGET = email_poc
-SOURCES = src/main.c src/utils.c src/users.c src/queue.c src/storage.c src/smtp.c src/imap.c src/pop3.c src/client.c
+CC       ?= gcc
+CFLAGS   ?= -std=c11 -O2 -Wall -Wextra
+CPPFLAGS += -D_GNU_SOURCE -Icommon
 
-.PHONY: all clean
-all: $(TARGET)
+COMMON = common/util.c common/net.c
+SERVER = server/main.c server/store.c server/smtp.c server/pop3.c server/imap.c
+CLIENT = client/main.c client/http.c client/api.c client/proto.c client/mime.c
 
-$(TARGET): $(SOURCES) include/email.h
-	$(CC) $(CFLAGS) $(SOURCES) -o $(TARGET)
+.PHONY: all server client clean
+
+all: bin/mailserver bin/mailclient
+
+server: bin/mailserver
+client: bin/mailclient
+
+bin/mailserver: $(SERVER) $(COMMON) server/server.h common/util.h common/net.h
+	@mkdir -p bin
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SERVER) $(COMMON)
+
+bin/mailclient: $(CLIENT) $(COMMON) client/client.h common/util.h common/net.h
+	@mkdir -p bin
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ $(CLIENT) $(COMMON)
 
 clean:
-	rm -f $(TARGET)
+	rm -rf bin

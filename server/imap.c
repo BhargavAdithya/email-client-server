@@ -1,0 +1,516 @@
+/*
+ * IMAP4rev1 server (RFC 3501 subset): the "server copy" of the mailbox.
+ *
+ * Supported: CAPABILITY NOOP LOGOUT LOGIN LIST LSUB SELECT EXAMINE APPEND
+ *            FETCH STORE SEARCH EXPUNGE CLOSE (and UID FETCH/STORE/SEARCH)
+ * FETCH items: UID FLAGS RFC822.SIZE BODY[HEADER] BODY.PEEK[HEADER]
+ *              RFC822.HEADER BODY[] BODY.PEEK[] RFC822
+ * Folders: INBOX and Sent.
+ *
+ * Non-standard: "XREGISTER user pass" creates a demo account, so the web
+ * client can offer sign-up.
+ */
+#include "server.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+
+#define MAX_APPEND (30 * 1024 * 1024)
+#define CAPS "IMAP4rev1 LITERAL+ XREGISTER"
+
+typedef struct {
+    conn_t c;
+    char user[64];
+    int authed, selected, readonly;
+    char folder[16];
+    unsigned *uids;
+    int n;
+} imap_t;
+
+static void reload(imap_t *s) {
+    free(s->uids);
+    s->uids = NULL;
+    s->n = store_list(s->user, s->folder, &s->uids);
+}
+
+/* Read an atom or "quoted string" argument. */
+static int get_astring(char **pp, char *out, size_t max) {
+    char *p = *pp;
+    size_t o = 0;
+    while (*p == ' ') p++;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            if (o + 1 < max) out[o++] = *p;
+            p++;
+        }
+        if (*p != '"') return 0;
+        p++;
+    } else {
+        if (!*p) return 0;
+        while (*p && *p != ' ') {
+            if (o + 1 < max) out[o++] = *p;
+            p++;
+        }
+    }
+    out[o] = '\0';
+    *pp = p;
+    return 1;
+}
+
+static void upper(char *s) {
+    for (; *s; s++) *s = (char)toupper((unsigned char)*s);
+}
+
+/* Is v in a sequence set like "1:*", "4", "2,5:7"? */
+static int in_set(const char *set, unsigned v, unsigned maxv) {
+    const char *p = set;
+    while (*p) {
+        unsigned a, b;
+        char *e;
+        if (*p == '*') {
+            a = maxv;
+            p++;
+        } else {
+            a = (unsigned)strtoul(p, &e, 10);
+            if (e == p) return 0;
+            p = e;
+        }
+        b = a;
+        if (*p == ':') {
+            p++;
+            if (*p == '*') {
+                b = maxv;
+                p++;
+            } else {
+                b = (unsigned)strtoul(p, &e, 10);
+                if (e == p) return 0;
+                p = e;
+            }
+        }
+        if (a > b) {
+            unsigned t = a;
+            a = b;
+            b = t;
+        }
+        if (v >= a && v <= b) return 1;
+        if (*p == ',') p++;
+        else break;
+    }
+    return 0;
+}
+
+/* Is tok present as a whole word in the (uppercased) FETCH item list? */
+static int has_token(const char *items, const char *tok) {
+    size_t tl = strlen(tok);
+    const char *p = items;
+    while ((p = strstr(p, tok)) != NULL) {
+        char before = p == items ? ' ' : p[-1], after = p[tl];
+        if ((before == ' ' || before == '(') && (after == ' ' || after == ')' || after == '\0')) return 1;
+        p += tl;
+    }
+    return 0;
+}
+
+static size_t header_len(const char *d, size_t n) {
+    const char *p = memmem(d, n, "\r\n\r\n", 4);
+    if (p) return (size_t)(p - d) + 4;
+    p = memmem(d, n, "\n\n", 2);
+    if (p) return (size_t)(p - d) + 2;
+    return n;
+}
+
+/* Append a FETCH item to both the wire response and the log summary. */
+static void add_item(sbuf *out, sbuf *sum, int *first, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void add_item(sbuf *out, sbuf *sum, int *first, const char *fmt, ...) {
+    sbuf t;
+    va_list ap;
+    sb_init(&t);
+    va_start(ap, fmt);
+    sb_vprintf(&t, fmt, ap);
+    va_end(ap);
+    if (!*first) {
+        sb_puts(out, " ");
+        sb_puts(sum, " ");
+    }
+    *first = 0;
+    sb_puts(out, t.data);
+    sb_puts(sum, t.data);
+    sb_free(&t);
+}
+
+static void fetch_one(imap_t *s, int i, const char *it, int uidcmd) {
+    unsigned uid = s->uids[i];
+    int want_uid = uidcmd || has_token(it, "UID");
+    int want_flags = has_token(it, "FLAGS");
+    int want_size = has_token(it, "RFC822.SIZE");
+    int want_hdr = strstr(it, "BODY[HEADER]") || strstr(it, "BODY.PEEK[HEADER]") || has_token(it, "RFC822.HEADER");
+    int full_peek = strstr(it, "BODY.PEEK[]") != NULL;
+    int full_seen = strstr(it, "BODY[]") != NULL || has_token(it, "RFC822");
+    char *data = NULL;
+    size_t len = 0;
+    int fl, first = 1;
+    sbuf out, sum;
+
+    if (want_hdr || full_peek || full_seen) {
+        data = store_read(s->user, s->folder, uid, &len);
+        if (!data) return;
+    }
+    fl = store_get_flags(s->user, s->folder, uid);
+    if (full_seen && !(fl & F_SEEN) && !s->readonly) { /* reading sets \Seen */
+        fl |= F_SEEN;
+        store_set_flags(s->user, s->folder, uid, fl);
+        want_flags = 1;
+    }
+
+    sb_init(&out);
+    sb_init(&sum);
+    sb_printf(&out, "* %d FETCH (", i + 1);
+    sb_printf(&sum, "* %d FETCH (", i + 1);
+    if (want_uid) add_item(&out, &sum, &first, "UID %u", uid);
+    if (want_flags) {
+        char fs[64];
+        flags_str(fl, fs, sizeof fs);
+        add_item(&out, &sum, &first, "FLAGS (%s)", fs);
+    }
+    if (want_size) add_item(&out, &sum, &first, "RFC822.SIZE %ld", store_size(s->user, s->folder, uid));
+    if (want_hdr) {
+        size_t hl = header_len(data, len);
+        add_item(&out, &sum, &first, "%s {%zu}", strstr(it, "[HEADER]") ? "BODY[HEADER]" : "RFC822.HEADER", hl);
+        sb_puts(&out, "\r\n");
+        sb_append(&out, data, hl);
+        sb_printf(&sum, " <%zu bytes of headers>", hl);
+    }
+    if (full_peek || full_seen) {
+        add_item(&out, &sum, &first, "%s {%zu}", (full_peek || strstr(it, "BODY[]")) ? "BODY[]" : "RFC822", len);
+        sb_puts(&out, "\r\n");
+        sb_append(&out, data, len);
+        sb_printf(&sum, " <%zu bytes of message>", len);
+    }
+    sb_puts(&out, ")\r\n");
+    sb_puts(&sum, ")");
+    conn_send(&s->c, out.data, out.len);
+    conn_log(&s->c, 1, sum.data);
+    sb_free(&out);
+    sb_free(&sum);
+    free(data);
+}
+
+static void cmd_login(imap_t *s, const char *tag, char *p) {
+    char u[64], pw[128];
+    if (!get_astring(&p, u, sizeof u) || !get_astring(&p, pw, sizeof pw)) {
+        conn_printf(&s->c, "%s BAD Syntax: LOGIN user password\r\n", tag);
+        return;
+    }
+    str_lower(u);
+    if (user_check(u, pw)) {
+        snprintf(s->user, sizeof s->user, "%s", u);
+        s->authed = 1;
+        s->selected = 0;
+        conn_printf(&s->c, "%s OK LOGIN completed\r\n", tag);
+    } else {
+        conn_printf(&s->c, "%s NO [AUTHENTICATIONFAILED] Invalid username or password\r\n", tag);
+    }
+}
+
+static void cmd_register(imap_t *s, const char *tag, char *p) {
+    char u[64], pw[128];
+    int r;
+    if (!get_astring(&p, u, sizeof u) || !get_astring(&p, pw, sizeof pw)) {
+        conn_printf(&s->c, "%s BAD Syntax: XREGISTER user password\r\n", tag);
+        return;
+    }
+    str_lower(u);
+    r = user_add(u, pw);
+    if (r == 0) {
+        log_line("[%s] new account %s@%s", s->c.tag, u, g_domain);
+        conn_printf(&s->c, "%s OK XREGISTER completed, account created\r\n", tag);
+    } else if (r == 1) {
+        conn_printf(&s->c, "%s NO [ALREADYEXISTS] That username is already taken\r\n", tag);
+    } else if (r == 2) {
+        conn_printf(&s->c, "%s NO Invalid username or password\r\n", tag);
+    } else {
+        conn_printf(&s->c, "%s NO [SERVERBUG] Could not save account\r\n", tag);
+    }
+}
+
+static int pat_match(const char *pat, const char *name) {
+    return !strcmp(pat, "*") || !strcmp(pat, "%") || !strcasecmp(pat, name);
+}
+
+static void cmd_list(imap_t *s, const char *tag, const char *cmd, char *p) {
+    char ref[256], pat[256];
+    if (!get_astring(&p, ref, sizeof ref) || !get_astring(&p, pat, sizeof pat)) {
+        conn_printf(&s->c, "%s BAD Syntax: %s reference mailbox\r\n", tag, cmd);
+        return;
+    }
+    if (!pat[0]) conn_printf(&s->c, "* %s (\\Noselect) \"/\" \"\"\r\n", cmd);
+    if (pat_match(pat, "INBOX")) conn_printf(&s->c, "* %s (\\HasNoChildren) \"/\" INBOX\r\n", cmd);
+    if (pat_match(pat, "Sent")) conn_printf(&s->c, "* %s (\\HasNoChildren \\Sent) \"/\" Sent\r\n", cmd);
+    conn_printf(&s->c, "%s OK %s completed\r\n", tag, cmd);
+}
+
+static void cmd_select(imap_t *s, const char *tag, const char *cmd, char *p) {
+    char name[64];
+    const char *f;
+    if (!get_astring(&p, name, sizeof name)) {
+        conn_printf(&s->c, "%s BAD Syntax: %s mailbox\r\n", tag, cmd);
+        return;
+    }
+    s->selected = 0;
+    f = folder_canon(name);
+    if (!f) {
+        conn_printf(&s->c, "%s NO [NONEXISTENT] Mailbox does not exist\r\n", tag);
+        return;
+    }
+    snprintf(s->folder, sizeof s->folder, "%s", f);
+    s->selected = 1;
+    s->readonly = !strcmp(cmd, "EXAMINE");
+    reload(s);
+    conn_printf(&s->c,
+                "* FLAGS (\\Seen \\Deleted)\r\n"
+                "* OK [PERMANENTFLAGS (\\Seen \\Deleted)] Flags permitted\r\n"
+                "* %d EXISTS\r\n* 0 RECENT\r\n"
+                "* OK [UIDVALIDITY %u] UIDs valid\r\n"
+                "* OK [UIDNEXT %u] Predicted next UID\r\n"
+                "%s OK [%s] %s completed\r\n",
+                s->n, store_uidvalidity(s->user, f), store_uidnext(s->user, f),
+                tag, s->readonly ? "READ-ONLY" : "READ-WRITE", cmd);
+}
+
+/* APPEND mailbox [(flags)] ["date"] {n} - returns -1 if the connection broke. */
+static int cmd_append(imap_t *s, const char *tag, char *p, sbuf *line) {
+    char name[64], *e, *buf, msg[64];
+    const char *f;
+    int fl = 0, plus = 0;
+    unsigned long n;
+    unsigned uid;
+    if (!get_astring(&p, name, sizeof name)) {
+        conn_printf(&s->c, "%s BAD Syntax: APPEND mailbox {size}\r\n", tag);
+        return 0;
+    }
+    while (*p == ' ') p++;
+    if (*p == '(') {
+        char *close = strchr(p, ')');
+        if (!close) {
+            conn_printf(&s->c, "%s BAD Unterminated flag list\r\n", tag);
+            return 0;
+        }
+        *close = '\0';
+        if (strcasestr(p, "\\Seen")) fl |= F_SEEN;
+        if (strcasestr(p, "\\Deleted")) fl |= F_DELETED;
+        p = close + 1;
+        while (*p == ' ') p++;
+    }
+    if (*p == '"') { /* optional date-time: ignored */
+        char *q = strchr(p + 1, '"');
+        if (q) p = q + 1;
+        while (*p == ' ') p++;
+    }
+    if (*p != '{') {
+        conn_printf(&s->c, "%s BAD Missing message literal\r\n", tag);
+        return 0;
+    }
+    n = strtoul(p + 1, &e, 10);
+    if (*e == '+') {
+        plus = 1;
+        e++;
+    }
+    if (*e != '}') {
+        conn_printf(&s->c, "%s BAD Bad literal\r\n", tag);
+        return 0;
+    }
+    if (n > MAX_APPEND) {
+        conn_printf(&s->c, "%s NO [TOOBIG] Message too large\r\n", tag);
+        return plus ? -1 : 0;
+    }
+    if (!plus) conn_printf(&s->c, "+ Ready for literal data\r\n");
+    buf = malloc(n + 1);
+    if (!buf || conn_read_exact(&s->c, buf, n) < 0) {
+        free(buf);
+        return -1;
+    }
+    snprintf(msg, sizeof msg, "<literal: %lu bytes>", n);
+    conn_log(&s->c, 0, msg);
+    if (conn_getline(&s->c, line) < 0) { /* end of the APPEND command line */
+        free(buf);
+        return -1;
+    }
+    f = folder_canon(name);
+    if (!f) conn_printf(&s->c, "%s NO [TRYCREATE] Mailbox does not exist\r\n", tag);
+    else if (store_add(s->user, f, buf, n, fl, &uid) != 0) conn_printf(&s->c, "%s NO Could not store message\r\n", tag);
+    else {
+        conn_printf(&s->c, "%s OK [APPENDUID %u %u] APPEND completed\r\n", tag, store_uidvalidity(s->user, f), uid);
+        if (s->selected && !strcmp(s->folder, f)) reload(s);
+    }
+    free(buf);
+    return 0;
+}
+
+static void cmd_fetch(imap_t *s, const char *tag, char *p, int uid) {
+    char set[512], items[512];
+    unsigned maxv = uid ? (s->n ? s->uids[s->n - 1] : 0) : (unsigned)s->n;
+    int i;
+    if (!get_astring(&p, set, sizeof set) || !*p) {
+        conn_printf(&s->c, "%s BAD Syntax: FETCH set items\r\n", tag);
+        return;
+    }
+    snprintf(items, sizeof items, "%s", p);
+    upper(items);
+    for (i = 0; i < s->n; i++) {
+        unsigned v = uid ? s->uids[i] : (unsigned)(i + 1);
+        if (in_set(set, v, maxv)) fetch_one(s, i, items, uid);
+    }
+    conn_printf(&s->c, "%s OK %sFETCH completed\r\n", tag, uid ? "UID " : "");
+}
+
+static void cmd_store(imap_t *s, const char *tag, char *p, int uid) {
+    char set[512], act[32];
+    unsigned maxv = uid ? (s->n ? s->uids[s->n - 1] : 0) : (unsigned)s->n;
+    int fl = 0, mode, silent, i;
+    if (!get_astring(&p, set, sizeof set) || !get_astring(&p, act, sizeof act)) {
+        conn_printf(&s->c, "%s BAD Syntax: STORE set +FLAGS (flags)\r\n", tag);
+        return;
+    }
+    upper(act);
+    mode = act[0] == '+' ? 1 : act[0] == '-' ? -1 : 0;
+    silent = strstr(act, ".SILENT") != NULL;
+    if (strncmp(act + (mode ? 1 : 0), "FLAGS", 5) != 0) {
+        conn_printf(&s->c, "%s BAD Unknown STORE item\r\n", tag);
+        return;
+    }
+    if (s->readonly) {
+        conn_printf(&s->c, "%s NO Mailbox is read-only\r\n", tag);
+        return;
+    }
+    if (strcasestr(p, "\\Seen")) fl |= F_SEEN;
+    if (strcasestr(p, "\\Deleted")) fl |= F_DELETED;
+    for (i = 0; i < s->n; i++) {
+        unsigned v = uid ? s->uids[i] : (unsigned)(i + 1);
+        int cur, nw;
+        char fs[64];
+        if (!in_set(set, v, maxv)) continue;
+        cur = store_get_flags(s->user, s->folder, s->uids[i]);
+        nw = mode == 1 ? (cur | fl) : mode == -1 ? (cur & ~fl) : fl;
+        store_set_flags(s->user, s->folder, s->uids[i], nw);
+        if (!silent) {
+            flags_str(nw, fs, sizeof fs);
+            if (uid) conn_printf(&s->c, "* %d FETCH (UID %u FLAGS (%s))\r\n", i + 1, s->uids[i], fs);
+            else conn_printf(&s->c, "* %d FETCH (FLAGS (%s))\r\n", i + 1, fs);
+        }
+    }
+    conn_printf(&s->c, "%s OK %sSTORE completed\r\n", tag, uid ? "UID " : "");
+}
+
+static void cmd_search(imap_t *s, const char *tag, char *p, int uid) {
+    char crit[256];
+    int unseen, seen, deleted, i;
+    sbuf out;
+    snprintf(crit, sizeof crit, " %s ", p);
+    upper(crit);
+    unseen = strstr(crit, " UNSEEN ") != NULL;
+    seen = strstr(crit, " SEEN ") != NULL;
+    deleted = strstr(crit, " DELETED ") != NULL;
+    sb_init(&out);
+    sb_puts(&out, "* SEARCH");
+    for (i = 0; i < s->n; i++) {
+        int fl = store_get_flags(s->user, s->folder, s->uids[i]);
+        if (unseen && (fl & F_SEEN)) continue;
+        if (seen && !(fl & F_SEEN)) continue;
+        if (deleted && !(fl & F_DELETED)) continue;
+        if (uid) sb_printf(&out, " %u", s->uids[i]);
+        else sb_printf(&out, " %d", i + 1);
+    }
+    sb_puts(&out, "\r\n");
+    conn_printf(&s->c, "%s", out.data);
+    conn_printf(&s->c, "%s OK %sSEARCH completed\r\n", tag, uid ? "UID " : "");
+    sb_free(&out);
+}
+
+static void cmd_expunge(imap_t *s, const char *tag, int silent) {
+    int i;
+    sbuf out;
+    if (s->readonly) {
+        if (tag) conn_printf(&s->c, "%s NO Mailbox is read-only\r\n", tag);
+        return;
+    }
+    sb_init(&out);
+    for (i = s->n - 1; i >= 0; i--) { /* highest first so sequence numbers stay valid */
+        if (store_get_flags(s->user, s->folder, s->uids[i]) & F_DELETED) {
+            store_delete(s->user, s->folder, s->uids[i]);
+            sb_printf(&out, "* %d EXPUNGE\r\n", i + 1);
+        }
+    }
+    reload(s);
+    if (!silent && out.len) conn_printf(&s->c, "%s", out.data);
+    if (tag) conn_printf(&s->c, "%s OK EXPUNGE completed\r\n", tag);
+    sb_free(&out);
+}
+
+void handle_imap(int fd, const char *peer) {
+    imap_t s;
+    sbuf line;
+    char tagbuf[96];
+
+    memset(&s, 0, sizeof s);
+    snprintf(tagbuf, sizeof tagbuf, "IMAP %s", peer);
+    conn_init(&s.c, fd, tagbuf, 1);
+    sb_init(&line);
+    log_line("[%s] connection opened", tagbuf);
+    conn_printf(&s.c, "* OK [CAPABILITY " CAPS "] %s Inlook IMAP4rev1 server ready\r\n", g_domain);
+
+    while (conn_getline(&s.c, &line) >= 0) {
+        char tag[64], cmd[32], *p = line.data;
+        int uid = 0;
+        if (!get_astring(&p, tag, sizeof tag) || !tag[0]) {
+            conn_printf(&s.c, "* BAD Empty command line\r\n");
+            continue;
+        }
+        if (!get_astring(&p, cmd, sizeof cmd)) {
+            conn_printf(&s.c, "%s BAD Missing command\r\n", tag);
+            continue;
+        }
+        upper(cmd);
+        if (!strcmp(cmd, "UID")) {
+            uid = 1;
+            if (!get_astring(&p, cmd, sizeof cmd)) {
+                conn_printf(&s.c, "%s BAD Missing UID command\r\n", tag);
+                continue;
+            }
+            upper(cmd);
+        }
+        while (*p == ' ') p++;
+
+        if (!strcmp(cmd, "CAPABILITY"))
+            conn_printf(&s.c, "* CAPABILITY " CAPS "\r\n%s OK CAPABILITY completed\r\n", tag);
+        else if (!strcmp(cmd, "NOOP"))
+            conn_printf(&s.c, "%s OK NOOP completed\r\n", tag);
+        else if (!strcmp(cmd, "LOGOUT")) {
+            conn_printf(&s.c, "* BYE Inlook IMAP server logging out\r\n%s OK LOGOUT completed\r\n", tag);
+            break;
+        } else if (!strcmp(cmd, "LOGIN")) cmd_login(&s, tag, p);
+        else if (!strcmp(cmd, "XREGISTER")) cmd_register(&s, tag, p);
+        else if (!s.authed) conn_printf(&s.c, "%s NO Please LOGIN first\r\n", tag);
+        else if (!strcmp(cmd, "LIST") || !strcmp(cmd, "LSUB")) cmd_list(&s, tag, cmd, p);
+        else if (!strcmp(cmd, "SELECT") || !strcmp(cmd, "EXAMINE")) cmd_select(&s, tag, cmd, p);
+        else if (!strcmp(cmd, "APPEND")) {
+            if (cmd_append(&s, tag, p, &line) < 0) break;
+        } else if (!s.selected) conn_printf(&s.c, "%s BAD No mailbox selected\r\n", tag);
+        else if (!strcmp(cmd, "FETCH")) cmd_fetch(&s, tag, p, uid);
+        else if (!strcmp(cmd, "STORE")) cmd_store(&s, tag, p, uid);
+        else if (!strcmp(cmd, "SEARCH")) cmd_search(&s, tag, p, uid);
+        else if (!strcmp(cmd, "EXPUNGE")) cmd_expunge(&s, tag, 0);
+        else if (!strcmp(cmd, "CLOSE")) {
+            cmd_expunge(&s, NULL, 1);
+            s.selected = 0;
+            conn_printf(&s.c, "%s OK CLOSE completed\r\n", tag);
+        } else conn_printf(&s.c, "%s BAD Unknown command %s\r\n", tag, cmd);
+    }
+    log_line("[%s] connection closed", tagbuf);
+    free(s.uids);
+    sb_free(&line);
+}
