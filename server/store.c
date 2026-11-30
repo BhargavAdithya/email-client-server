@@ -6,7 +6,8 @@
  *   <data>/mail/<user>/<Folder>/<uid>.flags  "\Seen \Deleted" (optional)
  *   <data>/mail/<user>/<Folder>/.uidnext, .uidvalidity
  *
- * Folders are INBOX and Sent.
+ * Folders are INBOX, Sent, Drafts and Trash. They are created on first use,
+ * so accounts made by an older version get the new folders automatically.
  */
 #include "server.h"
 
@@ -41,6 +42,8 @@ int store_init(void) {
 const char *folder_canon(const char *name) {
     if (!strcasecmp(name, "INBOX")) return "INBOX";
     if (!strcasecmp(name, "Sent")) return "Sent";
+    if (!strcasecmp(name, "Drafts")) return "Drafts";
+    if (!strcasecmp(name, "Trash")) return "Trash";
     return NULL;
 }
 
@@ -99,6 +102,8 @@ int user_add(const char *u, const char *p) {
     if (rc == 0) {
         ensure_folder(u, "INBOX");
         ensure_folder(u, "Sent");
+        ensure_folder(u, "Drafts");
+        ensure_folder(u, "Trash");
     }
     return rc;
 }
@@ -210,29 +215,52 @@ long store_size(const char *u, const char *f, unsigned uid) {
     return stat(p, &st) == 0 ? (long)st.st_size : 0;
 }
 
-int store_get_flags(const char *u, const char *f, unsigned uid) {
-    char p[900];
-    size_t len;
-    char *s;
-    int fl = 0;
-    msg_path(u, f, uid, "flags", p, sizeof p);
-    s = read_file(p, &len);
-    if (!s) return 0;
-    if (strstr(s, "\\Seen")) fl |= F_SEEN;
-    if (strstr(s, "\\Deleted")) fl |= F_DELETED;
-    free(s);
+/* System flags (RFC 3501) plus two keywords that remember which folder a
+ * message came from before it was moved to Trash, so Restore can put it back. */
+static const struct { int bit; const char *name; } FLAG_NAMES[] = {
+    {F_SEEN, "\\Seen"},   {F_ANSWERED, "\\Answered"}, {F_DELETED, "\\Deleted"},
+    {F_DRAFT, "\\Draft"}, {F_FROM_SENT, "$FromSent"}, {F_FROM_DRAFTS, "$FromDrafts"},
+};
+#define NFLAGS (int)(sizeof FLAG_NAMES / sizeof FLAG_NAMES[0])
+
+/* "(\Seen $FromSent)" -> bits. Unknown flags are ignored. */
+int flags_parse(const char *s) {
+    int fl = 0, i;
+    while (*s) {
+        size_t n;
+        while (*s == ' ' || *s == '(' || *s == ')' || *s == '\n' || *s == '\r') s++;
+        n = strcspn(s, " ()\r\n");
+        for (i = 0; i < NFLAGS && n; i++)
+            if (strlen(FLAG_NAMES[i].name) == n && !strncasecmp(s, FLAG_NAMES[i].name, n)) fl |= FLAG_NAMES[i].bit;
+        s += n;
+    }
     return fl;
 }
 
 void flags_str(int flags, char *out, size_t n) {
-    snprintf(out, n, "%s%s%s",
-             (flags & F_SEEN) ? "\\Seen" : "",
-             (flags & F_SEEN) && (flags & F_DELETED) ? " " : "",
-             (flags & F_DELETED) ? "\\Deleted" : "");
+    size_t o = 0;
+    int i;
+    out[0] = '\0';
+    for (i = 0; i < NFLAGS; i++)
+        if ((flags & FLAG_NAMES[i].bit) && o + strlen(FLAG_NAMES[i].name) + 2 < n)
+            o += (size_t)snprintf(out + o, n - o, "%s%s", o ? " " : "", FLAG_NAMES[i].name);
+}
+
+int store_get_flags(const char *u, const char *f, unsigned uid) {
+    char p[900];
+    size_t len;
+    char *s;
+    int fl;
+    msg_path(u, f, uid, "flags", p, sizeof p);
+    s = read_file(p, &len);
+    if (!s) return 0;
+    fl = flags_parse(s);
+    free(s);
+    return fl;
 }
 
 void store_set_flags(const char *u, const char *f, unsigned uid, int flags) {
-    char p[900], s[64];
+    char p[900], s[160];
     msg_path(u, f, uid, "flags", p, sizeof p);
     if (!flags) {
         unlink(p);
@@ -249,4 +277,15 @@ int store_delete(const char *u, const char *f, unsigned uid) {
     unlink(p);
     msg_path(u, f, uid, "eml", p, sizeof p);
     return unlink(p);
+}
+
+/* Copy a message and its flags to another folder (IMAP COPY / MOVE). */
+int store_copy(const char *u, const char *from, unsigned uid, const char *to, unsigned *newuid) {
+    size_t len;
+    char *data = store_read(u, from, uid, &len);
+    int rc;
+    if (!data) return -1;
+    rc = store_add(u, to, data, len, store_get_flags(u, from, uid) & ~F_DELETED, newuid);
+    free(data);
+    return rc;
 }

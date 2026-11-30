@@ -1,13 +1,19 @@
 /*
  * IMAP4rev1 server (RFC 3501 subset): the "server copy" of the mailbox.
  *
- * Supported: CAPABILITY NOOP LOGOUT LOGIN LIST LSUB SELECT EXAMINE APPEND
- *            FETCH STORE SEARCH EXPUNGE CLOSE (and UID FETCH/STORE/SEARCH)
+ * Supported: CAPABILITY NOOP LOGOUT LOGIN LIST LSUB STATUS SELECT EXAMINE
+ *            APPEND FETCH STORE SEARCH COPY MOVE EXPUNGE CLOSE
+ *            (and UID FETCH/STORE/SEARCH/COPY/MOVE/EXPUNGE)
+ * Extensions: UIDPLUS (RFC 4315: APPENDUID, COPYUID, UID EXPUNGE),
+ *             MOVE (RFC 6851), SPECIAL-USE (RFC 6154: \Sent \Drafts \Trash)
  * FETCH items: UID FLAGS RFC822.SIZE BODY[HEADER] BODY.PEEK[HEADER]
  *              RFC822.HEADER BODY[] BODY.PEEK[] RFC822
- * Folders: INBOX and Sent.
+ * Folders: INBOX, Sent, Drafts, Trash.
  *
- * Non-standard: "XREGISTER user pass" creates a demo account, so the web
+ * Every client that logs in to the same account sees this one copy of the
+ * mailbox, which is what keeps several devices in sync.
+ *
+ * Non-standard: "XREGISTER user pass" creates a demo account, so the
  * client can offer sign-up.
  */
 #include "server.h"
@@ -19,7 +25,7 @@
 #include <ctype.h>
 
 #define MAX_APPEND (30 * 1024 * 1024)
-#define CAPS "IMAP4rev1 LITERAL+ XREGISTER"
+#define CAPS "IMAP4rev1 LITERAL+ UIDPLUS MOVE SPECIAL-USE XREGISTER"
 
 typedef struct {
     conn_t c;
@@ -173,7 +179,7 @@ static void fetch_one(imap_t *s, int i, const char *it, int uidcmd) {
     sb_printf(&sum, "* %d FETCH (", i + 1);
     if (want_uid) add_item(&out, &sum, &first, "UID %u", uid);
     if (want_flags) {
-        char fs[64];
+        char fs[160];
         flags_str(fl, fs, sizeof fs);
         add_item(&out, &sum, &first, "FLAGS (%s)", fs);
     }
@@ -251,6 +257,8 @@ static void cmd_list(imap_t *s, const char *tag, const char *cmd, char *p) {
     if (!pat[0]) conn_printf(&s->c, "* %s (\\Noselect) \"/\" \"\"\r\n", cmd);
     if (pat_match(pat, "INBOX")) conn_printf(&s->c, "* %s (\\HasNoChildren) \"/\" INBOX\r\n", cmd);
     if (pat_match(pat, "Sent")) conn_printf(&s->c, "* %s (\\HasNoChildren \\Sent) \"/\" Sent\r\n", cmd);
+    if (pat_match(pat, "Drafts")) conn_printf(&s->c, "* %s (\\HasNoChildren \\Drafts) \"/\" Drafts\r\n", cmd);
+    if (pat_match(pat, "Trash")) conn_printf(&s->c, "* %s (\\HasNoChildren \\Trash) \"/\" Trash\r\n", cmd);
     conn_printf(&s->c, "%s OK %s completed\r\n", tag, cmd);
 }
 
@@ -272,8 +280,8 @@ static void cmd_select(imap_t *s, const char *tag, const char *cmd, char *p) {
     s->readonly = !strcmp(cmd, "EXAMINE");
     reload(s);
     conn_printf(&s->c,
-                "* FLAGS (\\Seen \\Deleted)\r\n"
-                "* OK [PERMANENTFLAGS (\\Seen \\Deleted)] Flags permitted\r\n"
+                "* FLAGS (" FLAG_LIST ")\r\n"
+                "* OK [PERMANENTFLAGS (" FLAG_LIST ")] Flags permitted\r\n"
                 "* %d EXISTS\r\n* 0 RECENT\r\n"
                 "* OK [UIDVALIDITY %u] UIDs valid\r\n"
                 "* OK [UIDNEXT %u] Predicted next UID\r\n"
@@ -301,8 +309,7 @@ static int cmd_append(imap_t *s, const char *tag, char *p, sbuf *line) {
             return 0;
         }
         *close = '\0';
-        if (strcasestr(p, "\\Seen")) fl |= F_SEEN;
-        if (strcasestr(p, "\\Deleted")) fl |= F_DELETED;
+        fl = flags_parse(p);
         p = close + 1;
         while (*p == ' ') p++;
     }
@@ -387,12 +394,11 @@ static void cmd_store(imap_t *s, const char *tag, char *p, int uid) {
         conn_printf(&s->c, "%s NO Mailbox is read-only\r\n", tag);
         return;
     }
-    if (strcasestr(p, "\\Seen")) fl |= F_SEEN;
-    if (strcasestr(p, "\\Deleted")) fl |= F_DELETED;
+    fl = flags_parse(p);
     for (i = 0; i < s->n; i++) {
         unsigned v = uid ? s->uids[i] : (unsigned)(i + 1);
         int cur, nw;
-        char fs[64];
+        char fs[160];
         if (!in_set(set, v, maxv)) continue;
         cur = store_get_flags(s->user, s->folder, s->uids[i]);
         nw = mode == 1 ? (cur | fl) : mode == -1 ? (cur & ~fl) : fl;
@@ -431,7 +437,10 @@ static void cmd_search(imap_t *s, const char *tag, char *p, int uid) {
     sb_free(&out);
 }
 
-static void cmd_expunge(imap_t *s, const char *tag, int silent) {
+/* EXPUNGE permanently removes every \Deleted message; "UID EXPUNGE set"
+ * (UIDPLUS) only those in the set, so other clients' marks are left alone. */
+static void cmd_expunge(imap_t *s, const char *tag, int silent, const char *uidset) {
+    unsigned maxv = s->n ? s->uids[s->n - 1] : 0;
     int i;
     sbuf out;
     if (s->readonly) {
@@ -440,6 +449,7 @@ static void cmd_expunge(imap_t *s, const char *tag, int silent) {
     }
     sb_init(&out);
     for (i = s->n - 1; i >= 0; i--) { /* highest first so sequence numbers stay valid */
+        if (uidset && !in_set(uidset, s->uids[i], maxv)) continue;
         if (store_get_flags(s->user, s->folder, s->uids[i]) & F_DELETED) {
             store_delete(s->user, s->folder, s->uids[i]);
             sb_printf(&out, "* %d EXPUNGE\r\n", i + 1);
@@ -447,7 +457,111 @@ static void cmd_expunge(imap_t *s, const char *tag, int silent) {
     }
     reload(s);
     if (!silent && out.len) conn_printf(&s->c, "%s", out.data);
-    if (tag) conn_printf(&s->c, "%s OK EXPUNGE completed\r\n", tag);
+    if (tag) conn_printf(&s->c, "%s OK %sEXPUNGE completed\r\n", tag, uidset ? "UID " : "");
+    sb_free(&out);
+}
+
+/* COPY / MOVE set mailbox. The reply carries [COPYUID validity old new]
+ * (UIDPLUS) so the client knows the message's UID in the target folder. */
+static void cmd_copy(imap_t *s, const char *tag, char *p, int uid, int move) {
+    char set[512], name[64];
+    const char *cmd = move ? "MOVE" : "COPY", *dst;
+    unsigned maxv = uid ? (s->n ? s->uids[s->n - 1] : 0) : (unsigned)s->n;
+    int i, *hit, nhit = 0, fail = 0;
+    sbuf olds, news, out;
+    if (!get_astring(&p, set, sizeof set) || !get_astring(&p, name, sizeof name)) {
+        conn_printf(&s->c, "%s BAD Syntax: %s set mailbox\r\n", tag, cmd);
+        return;
+    }
+    if (!(dst = folder_canon(name))) {
+        conn_printf(&s->c, "%s NO [TRYCREATE] Mailbox does not exist\r\n", tag);
+        return;
+    }
+    if (move && (s->readonly || !strcmp(dst, s->folder))) {
+        conn_printf(&s->c, "%s NO Cannot move messages there\r\n", tag);
+        return;
+    }
+    hit = calloc((size_t)s->n + 1, sizeof *hit);
+    if (!hit) {
+        conn_printf(&s->c, "%s NO [SERVERBUG] Out of memory\r\n", tag);
+        return;
+    }
+    sb_init(&olds);
+    sb_init(&news);
+    sb_init(&out);
+    for (i = 0; i < s->n; i++) {
+        unsigned v = uid ? s->uids[i] : (unsigned)(i + 1), nu;
+        if (!in_set(set, v, maxv)) continue;
+        if (store_copy(s->user, s->folder, s->uids[i], dst, &nu) != 0) {
+            fail = 1;
+            break;
+        }
+        sb_printf(&olds, "%s%u", olds.len ? "," : "", s->uids[i]);
+        sb_printf(&news, "%s%u", news.len ? "," : "", nu);
+        hit[i] = 1;
+        nhit++;
+    }
+    if (fail) {
+        conn_printf(&s->c, "%s NO Could not %s all messages\r\n", tag, move ? "move" : "copy");
+    } else if (!nhit) {
+        conn_printf(&s->c, "%s OK %s%s completed, no messages matched\r\n", tag, uid ? "UID " : "", cmd);
+    } else if (!move) {
+        conn_printf(&s->c, "%s OK [COPYUID %u %s %s] %s%s completed\r\n", tag, store_uidvalidity(s->user, dst),
+                    olds.data, news.data, uid ? "UID " : "", cmd);
+    } else { /* MOVE = copy, then expunge the originals */
+        conn_printf(&s->c, "* OK [COPYUID %u %s %s] Moved\r\n", store_uidvalidity(s->user, dst), olds.data, news.data);
+        for (i = s->n - 1; i >= 0; i--)
+            if (hit[i]) {
+                store_delete(s->user, s->folder, s->uids[i]);
+                sb_printf(&out, "* %d EXPUNGE\r\n", i + 1);
+            }
+        reload(s);
+        conn_printf(&s->c, "%s%s OK %s%s completed\r\n", out.data, tag, uid ? "UID " : "", cmd);
+    }
+    free(hit);
+    sb_free(&olds);
+    sb_free(&news);
+    sb_free(&out);
+}
+
+/* STATUS mailbox (MESSAGES UNSEEN UIDNEXT UIDVALIDITY RECENT): counters
+ * without selecting the folder - used for unread counts and new-mail checks. */
+static void cmd_status(imap_t *s, const char *tag, char *p) {
+    char name[64], items[256];
+    const char *f;
+    unsigned *uids;
+    int n, i, unseen = 0, first = 1;
+    sbuf out;
+    if (!get_astring(&p, name, sizeof name) || !*p) {
+        conn_printf(&s->c, "%s BAD Syntax: STATUS mailbox (items)\r\n", tag);
+        return;
+    }
+    if (!(f = folder_canon(name))) {
+        conn_printf(&s->c, "%s NO [NONEXISTENT] Mailbox does not exist\r\n", tag);
+        return;
+    }
+    snprintf(items, sizeof items, " %s ", p);
+    upper(items);
+    for (i = 0; items[i]; i++)
+        if (items[i] == '(' || items[i] == ')') items[i] = ' ';
+    n = store_list(s->user, f, &uids);
+    for (i = 0; i < n; i++)
+        if (!(store_get_flags(s->user, f, uids[i]) & F_SEEN)) unseen++;
+    free(uids);
+    sb_init(&out);
+    sb_printf(&out, "* STATUS %s (", f);
+#define ITEM(k, fmt, v)                                                    \
+    if (strstr(items, " " k " ")) {                                       \
+        sb_printf(&out, "%s" k " " fmt, first ? "" : " ", v);              \
+        first = 0;                                                         \
+    }
+    ITEM("MESSAGES", "%d", n)
+    ITEM("RECENT", "%d", 0)
+    ITEM("UNSEEN", "%d", unseen)
+    ITEM("UIDNEXT", "%u", store_uidnext(s->user, f))
+    ITEM("UIDVALIDITY", "%u", store_uidvalidity(s->user, f))
+#undef ITEM
+    conn_printf(&s->c, "%s)\r\n%s OK STATUS completed\r\n", out.data, tag);
     sb_free(&out);
 }
 
@@ -497,15 +611,20 @@ void handle_imap(int fd, const char *peer) {
         else if (!s.authed) conn_printf(&s.c, "%s NO Please LOGIN first\r\n", tag);
         else if (!strcmp(cmd, "LIST") || !strcmp(cmd, "LSUB")) cmd_list(&s, tag, cmd, p);
         else if (!strcmp(cmd, "SELECT") || !strcmp(cmd, "EXAMINE")) cmd_select(&s, tag, cmd, p);
+        else if (!strcmp(cmd, "STATUS")) cmd_status(&s, tag, p);
         else if (!strcmp(cmd, "APPEND")) {
             if (cmd_append(&s, tag, p, &line) < 0) break;
         } else if (!s.selected) conn_printf(&s.c, "%s BAD No mailbox selected\r\n", tag);
         else if (!strcmp(cmd, "FETCH")) cmd_fetch(&s, tag, p, uid);
         else if (!strcmp(cmd, "STORE")) cmd_store(&s, tag, p, uid);
         else if (!strcmp(cmd, "SEARCH")) cmd_search(&s, tag, p, uid);
-        else if (!strcmp(cmd, "EXPUNGE")) cmd_expunge(&s, tag, 0);
-        else if (!strcmp(cmd, "CLOSE")) {
-            cmd_expunge(&s, NULL, 1);
+        else if (!strcmp(cmd, "COPY")) cmd_copy(&s, tag, p, uid, 0);
+        else if (!strcmp(cmd, "MOVE")) cmd_copy(&s, tag, p, uid, 1);
+        else if (!strcmp(cmd, "EXPUNGE")) {
+            if (uid && !*p) conn_printf(&s.c, "%s BAD Syntax: UID EXPUNGE set\r\n", tag);
+            else cmd_expunge(&s, tag, 0, uid ? p : NULL);
+        } else if (!strcmp(cmd, "CLOSE")) {
+            cmd_expunge(&s, NULL, 1, NULL);
             s.selected = 0;
             conn_printf(&s.c, "%s OK CLOSE completed\r\n", tag);
         } else conn_printf(&s.c, "%s BAD Unknown command %s\r\n", tag, cmd);

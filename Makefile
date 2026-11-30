@@ -4,7 +4,7 @@ CPPFLAGS += -D_GNU_SOURCE -Icommon
 
 COMMON = common/util.c common/net.c
 SERVER = server/main.c server/store.c server/smtp.c server/pop3.c server/imap.c
-CLIENT = client/main.c client/mailbox.c client/proto.c client/mime.c
+CLIENT = client/main.c client/mailbox.c client/thread.c client/proto.c client/mime.c
 
 .PHONY: all server client clean
 

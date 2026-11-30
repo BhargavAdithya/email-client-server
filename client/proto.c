@@ -77,7 +77,10 @@ static int imap_wait(imap_c *m, const char *tag, imap_cb cb, void *ctx, char *er
         }
         if (!strncmp(line.data, tag, tl) && line.data[tl] == ' ') {
             const char *st = line.data + tl + 1;
-            if (!strncmp(st, "OK", 2)) rc = 1;
+            if (!strncmp(st, "OK", 2)) {
+                rc = 1;
+                snprintf(m->ok, sizeof m->ok, "%s", st); /* e.g. "OK [APPENDUID 17 4] ..." */
+            }
             else {
                 rc = 0;
                 if (!strncmp(st, "NO ", 3)) st += 3;

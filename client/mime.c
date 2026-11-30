@@ -402,25 +402,89 @@ static void safe_type(char *out, size_t n, const char *t) {
     else snprintf(out, n, "%s", t);
 }
 
-char *mime_build(const char *from, const char *to, const char *cc, const char *subject, const char *body,
-                 const mime_att *atts, int natt, size_t *outlen) {
+/* A new globally unique Message-ID such as <3f9a...e1.1764500000@inlook.test> */
+void mime_new_id(char *out, size_t n) {
+    char rnd[17];
+    random_hex(rnd, 8);
+    snprintf(out, n, "<%s.%ld@%s>", rnd, (long)time(NULL), g_domain);
+}
+
+/* "Mon, 30 Nov 2026 10:15:00 +0530" -> seconds since 1970 (UTC). */
+time_t mime_time(const char *date) {
+    struct tm tm;
+    const char *p = strchr(date, ',');
+    char *rest;
+    long off = 0;
+    memset(&tm, 0, sizeof tm);
+    p = p ? p + 1 : date;
+    while (*p == ' ') p++;
+    rest = strptime(p, "%d %b %Y %H:%M:%S", &tm);
+    if (!rest) return 0;
+    while (*rest == ' ') rest++;
+    if ((rest[0] == '+' || rest[0] == '-') && isdigit((unsigned char)rest[1])) {
+        long v = strtol(rest + 1, NULL, 10);
+        off = (v / 100) * 3600 + (v % 100) * 60;
+        if (rest[0] == '-') off = -off;
+    }
+    return timegm(&tm) - off;
+}
+
+/* A header that holds Message-IDs: keep only "<...>" tokens, one per folded line. */
+static void add_id_header(sbuf *b, const char *name, const char *ids) {
+    const char *p = ids;
+    int first = 1;
+    if (!ids || !*ids) return;
+    while ((p = strchr(p, '<')) != NULL) {
+        const char *e = strchr(p, '>');
+        size_t k;
+        if (!e) break;
+        for (k = 1; p + k < e; k++)
+            if ((unsigned char)p[k] <= ' ' || p[k] == '<') break;
+        if (p + k == e && e - p < 250) {
+            if (first) sb_printf(b, "%s: ", name);
+            else sb_puts(b, "\r\n ");
+            sb_append(b, p, (size_t)(e - p + 1));
+            first = 0;
+        }
+        p = e + 1;
+    }
+    if (!first) sb_puts(b, "\r\n");
+}
+
+char *mime_build(const mime_spec *s, size_t *outlen) {
     sbuf b;
-    char date[64], rnd[17], bnd[64], subj[901], fname[256], ctype[128];
-    int i;
+    char date[64], rnd[17], bnd[64], subj[901], fname[256], ctype[128], id[256], hv[1100];
+    const mime_att *atts = s->atts;
+    const char *body = s->body ? s->body : "";
+    int i, natt = s->natt;
     size_t k;
 
     sb_init(&b);
     rfc5322_date(date, sizeof date);
     random_hex(rnd, 8);
-    clean_header(subj, sizeof subj, subject);
+    clean_header(subj, sizeof subj, s->subject);
+    if (s->message_id && s->message_id[0]) clean_header(id, sizeof id, s->message_id);
+    else mime_new_id(id, sizeof id);
 
-    sb_printf(&b, "From: %s\r\nTo: %s\r\n", from, to);
-    if (cc && *cc) sb_printf(&b, "Cc: %s\r\n", cc);
+    clean_header(hv, sizeof hv, s->from);
+    sb_printf(&b, "From: %s\r\n", hv);
+    clean_header(hv, sizeof hv, s->to);
+    sb_printf(&b, "To: %s\r\n", hv);
+    if (s->cc && *s->cc) {
+        clean_header(hv, sizeof hv, s->cc);
+        sb_printf(&b, "Cc: %s\r\n", hv);
+    }
+    if (s->bcc && *s->bcc) { /* only in drafts and the sender's Sent copy, never on the wire */
+        clean_header(hv, sizeof hv, s->bcc);
+        sb_printf(&b, "Bcc: %s\r\n", hv);
+    }
     sb_puts(&b, "Subject: ");
     if (is_ascii(subj)) sb_puts(&b, subj);
     else add_encoded_words(&b, subj, 1);
-    sb_printf(&b, "\r\nDate: %s\r\nMessage-ID: <%s.%ld@%s>\r\nMIME-Version: 1.0\r\nX-Mailer: Inlook Mail Client\r\n",
-              date, rnd, (long)time(NULL), g_domain);
+    sb_printf(&b, "\r\nDate: %s\r\nMessage-ID: %s\r\n", date, id);
+    add_id_header(&b, "In-Reply-To", s->in_reply_to);
+    add_id_header(&b, "References", s->references);
+    sb_puts(&b, "MIME-Version: 1.0\r\nX-Mailer: Inlook Mail Client\r\n");
 
     if (natt == 0) {
         sb_puts(&b, "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");

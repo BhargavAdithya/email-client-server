@@ -2,3 +2,4 @@ bin/
 maildata/
 localmail/
 *.log
+downloads/
