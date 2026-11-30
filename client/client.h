@@ -7,33 +7,8 @@
 extern char g_server[256];
 extern int g_smtp_port, g_pop3_port, g_imap_port;
 extern char g_domain[128];
-extern char g_localdir[512];
-extern char g_webdir[512];
-
-/* ---------- http.c: tiny HTTP/1.1 server for the web UI ---------- */
-#define MAX_KV 200
-typedef struct { char *key; char *val; } kv_t;
-typedef struct { kv_t kv[MAX_KV]; int n; } form_t;
-typedef struct {
-    char method[16];
-    char path[512];
-    char query[4096];
-    char sid[80];
-    sbuf raw;
-    char *body;
-    size_t body_len;
-} http_req;
-
-int http_read(int fd, http_req *r);   /* 0 ok, -1 bad/closed, -2 too large */
-void form_parse(form_t *f, char *s);   /* application/x-www-form-urlencoded */
-const char *form_get(const form_t *f, const char *key);
-void http_reply(int fd, int status, const char *ctype, const char *extra, const void *body, size_t len);
-void http_json(int fd, int status, const char *extra, sbuf *b);
-void http_error(int fd, int status, const char *msg);
-void http_file(int fd, const char *name, const char *ctype);
-
-/* ---------- api.c ---------- */
-void api_handle(int fd, http_req *r);
+extern char g_localdir[512];      /* POP3 local copies          */
+extern char g_dldir[512];         /* saved attachments          */
 
 /* ---------- proto.c: SMTP / IMAP / POP3 clients ---------- */
 typedef struct { conn_t c; int tagn; } imap_c;
@@ -60,5 +35,28 @@ void mime_parse(mime_msg *m, const char *msg, size_t len);
 void mime_free(mime_msg *m);
 char *mime_build(const char *from, const char *to, const char *cc, const char *subject, const char *body,
                  const mime_att *atts, int natt, size_t *outlen);
+
+/* ---------- mailbox.c: mailbox operations built on the protocols ---------- */
+typedef struct { char user[64]; char pass[128]; } creds_t;
+typedef struct {
+    char id[64];          /* IMAP UID, or local file id */
+    char from[256], to[512], subject[256], date[64];
+    int seen, attach;
+    long size;
+} summary_t;
+
+#define FOLDER_INBOX "INBOX"
+#define FOLDER_SENT  "Sent"
+#define FOLDER_LOCAL "Local"
+
+void local_dir(const char *user, char *out, size_t n);
+int mb_login(const char *u, const char *p, char *err, size_t en);      /* 1 ok, 0 rejected, -1 error */
+int mb_register(const char *u, const char *p, char *err, size_t en);   /* 1 ok, 0 rejected, -1 error */
+int mb_list(const creds_t *c, const char *folder, summary_t **out, int *n, char *err, size_t en);
+char *mb_load(const creds_t *c, const char *folder, const char *id, int peek, size_t *len, char *err, size_t en);
+int mb_set_seen(const creds_t *c, const char *folder, const char *id, int seen, char *err, size_t en);
+int mb_delete(const creds_t *c, const char *folder, const char *id, char *err, size_t en);
+int mb_send(const creds_t *c, const char *to, const char *cc, const char *bcc, const char *subject,
+            const char *body, const mime_att *atts, int natt, int *nrcpt, int *saved, char *err, size_t en);
 
 #endif

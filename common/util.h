@@ -32,6 +32,7 @@ int mkdir_p(const char *path);
 char *read_file(const char *path, size_t *len);
 int write_file_atomic(const char *path, const void *data, size_t len);
 
+extern int g_log_enabled;   /* 0 = log_line() prints nothing */
 void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void random_hex(char *out, size_t nbytes);   /* out needs 2*nbytes+1 */
 void rfc5322_date(char *buf, size_t n);

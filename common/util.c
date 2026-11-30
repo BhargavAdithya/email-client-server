@@ -229,11 +229,14 @@ int write_file_atomic(const char *path, const void *data, size_t len) {
 
 /* ---------- misc ---------- */
 
+int g_log_enabled = 1;
+
 void log_line(const char *fmt, ...) {
     char ts[32], msg[1200];
     time_t t = time(NULL);
     struct tm tm;
     va_list ap;
+    if (!g_log_enabled) return;
     localtime_r(&t, &tm);
     strftime(ts, sizeof ts, "%H:%M:%S", &tm);
     va_start(ap, fmt);
