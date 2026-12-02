@@ -1,0 +1,218 @@
+Test folder: <temporary folder>
+Ports: SMTP 36507  POP3 57599  IMAP 48423
+
+=== 1. Input validation (menus) ===
+  [PASS] letters refused at the start menu
+  [PASS] decimal 2.5 refused
+  [PASS] decimal 1.0 refused
+  [PASS] -1 refused (out of range)
+  [PASS] 9 refused (out of range)
+  [PASS] empty input asks again
+  [PASS] over-long input refused, not truncated
+  [PASS] control characters (arrow key) refused
+  [PASS] program still exits normally with 0
+  [PASS] program did not treat 'abc' as Exit (old bug)
+
+=== 2-3. Registration, login, password storage ===
+  [PASS] empty input cancels registration
+  [PASS] name with < > refused
+  [PASS] name without letters refused
+  [PASS] address without @domain refused
+  [PASS] 'alice@' refused as invalid
+  [PASS] 'al..ice@' refused
+  [PASS] other domain refused
+  [PASS] '-alice@' refused (must start with letter/digit)
+  [PASS] availability checked before password
+  [PASS] short password refused
+  [PASS] password needs letter and digit
+  [PASS] password with leading space refused
+  [PASS] password confirmation mismatch detected
+  [PASS] account created
+  [PASS] duplicate address refused at step 2
+  [PASS] duplicate refused by the server too (XREGISTER)
+  [PASS] server enforces password rules too
+  [PASS] users.txt holds salted hashes
+  [PASS] no plain-text password in users.txt
+  [PASS] every account has its own salt
+  [PASS] wrong password / unknown address rejected
+  [PASS] after 3 failed tries back to start menu
+  [PASS] sign-in requires the full address
+  [PASS] sign-in works, address is case-insensitive
+  [PASS] server logs successful authentication
+  [PASS] server logs failed authentication
+  [PASS] old plain-text account can sign in
+  [PASS] ...and its password is rewritten as a hash
+
+=== Sending and receiving ===
+  [PASS] bob sends to alice (Cc carol, Bcc dave)
+  [PASS] alice has the message in INBOX on the server
+  [PASS] carol has the message in INBOX on the server
+  [PASS] dave has the message in INBOX on the server
+  [PASS] delivered copy hides Bcc
+  [PASS] From header has the display name
+  [PASS] sender's Sent copy keeps Bcc
+  [PASS] alice sees 1 unread in the menu
+  [PASS] alice opens the message
+  [PASS] opening marks it read on the server
+  [PASS] To 'alice' (no domain) refused
+  [PASS] To other domain refused
+  [PASS] empty To refused (required)
+  [PASS] bad Cc refused
+  [PASS] over-long subject refused
+  [PASS] review menu refuses 9 and abc
+  [PASS] message finally sent
+  [PASS] unknown recipient explained in words
+  [PASS] ...the message is not lost (stays in compose, saved on request)
+  [PASS] server logs message received + delivered
+
+=== 9. Conversations (threading) ===
+  [PASS] alice replies all
+  [PASS] bob sees '(2) Re: Project kickoff' as one conversation
+  [PASS] bob replies again
+  [PASS] alice sees the whole exchange as '(3) Re: Project kickoff'
+  [PASS] unrelated mail stays a separate conversation
+  [PASS] conversation shows Inbox and Sent messages, oldest first
+  [PASS] reply carries In-Reply-To and References headers
+  [PASS] carol (Cc) got the reply-all in the same conversation
+  [PASS] replied conversation is marked R
+
+=== 8. Drafts: save, edit, cancel, send ===
+  [PASS] save as draft
+  [PASS] edit screen lists what can be changed
+  [PASS] edited draft saved, still exactly one draft
+  [PASS] cancel editing keeps the original
+  [PASS] auto-save happens while typing
+  [PASS] cancel after auto-save puts the original back
+  [PASS] send a draft from Drafts
+  [PASS] sent draft is in Sent
+  [PASS] discard asks for confirmation and removes the draft
+
+=== 7. Attachments ===
+  [PASS] missing file explained
+  [PASS] folder refused
+  [PASS] program file blocked
+  [PASS] over 10 MB refused
+  [PASS] quoted path and path with spaces accepted
+  [PASS] empty file can be attached
+  [PASS] list shows attached files with sizes
+  [PASS] invalid number when removing refused
+  [PASS] attachment removed
+  [PASS] message with 5 attachments sent
+  [PASS] server logs the attachments it received
+  [PASS] receiver sees attachment info (name, size, type)
+  [PASS] photo.bin saved and identical byte for byte
+  [PASS] report.pdf saved and identical byte for byte
+  [PASS] notes.txt saved and identical byte for byte
+  [PASS] empty.dat saved and identical byte for byte
+  [PASS] name with space.txt saved and identical byte for byte
+  [PASS] open a text attachment shows it
+  [PASS] saving again never overwrites (photo(1).bin)
+  [PASS] forward sends the attachments on
+  [PASS] 9.5 MB attachment sent
+  [PASS] 9.5 MB attachment received intact (0.6s round trip)
+  [PASS] server refuses a 30 MB message up front (SMTP SIZE)
+
+=== 9. Deletion cases, Trash, restore, permanent delete ===
+  [PASS] frank replied (conversation of 2)
+  [PASS] case 1: delete ONE message of a conversation
+  [PASS] case 1: only that message left frank's Inbox
+  [PASS] case 1: his reply in Sent is unaffected
+  [PASS] case 4: erin's copies are untouched
+  [PASS] case 2: new reply joins the conversation (m2 + m3)
+  [PASS] case 2: the deleted message is NOT brought back
+  [PASS] case 2: the view says 1 message is in Trash
+  [PASS] case 3: whole-conversation delete is a separate, confirmed action
+  [PASS] case 3: both messages moved to Trash
+  [PASS] case 5: restore puts a sent message back in Sent
+  [PASS] case 5: permanent delete removes the file from the server disk
+  [PASS] case 5: Empty Trash
+  [PASS] case 4: erin still has every message she sent/received
+  [PASS] server logs moves and permanent deletions
+
+=== 10. POP3 ===
+  [PASS] POP3 wrong password -> -ERR
+  [PASS] POP3 USER/PASS with full address
+  [PASS] STAT
+  [PASS] UIDL lists stable unique ids
+  [PASS] RETR returns the whole message
+  [PASS] RETR 0 / 99 / abc / 1.5 rejected
+  [PASS] second POP3 session refused while Inbox is locked
+  [PASS] interrupted session (no QUIT): DELE not applied
+  [PASS] server logs the cancelled deletion
+  [PASS] DELE + RSET + DELE + QUIT removes exactly one
+  [PASS] client download (keep): local copies made
+  [PASS] client download (keep): server Inbox unchanged
+  [PASS] download again: nothing new (UIDL remembers)
+  [PASS] client download (don't keep): removed from server
+  [PASS] local copies readable without IMAP
+
+=== 10. IMAP ===
+  [PASS] greeting lists capabilities
+  [PASS] commands before LOGIN refused
+  [PASS] LOGIN
+  [PASS] LIST shows INBOX Sent Drafts Trash with special-use
+  [PASS] SELECT unknown folder -> NO
+  [PASS] SELECT INBOX reports EXISTS/UIDVALIDITY/UIDNEXT
+  [PASS] UID FETCH flags
+  [PASS] another session sees the unread flag (sync)
+  [PASS] reading on device 2 marks \Seen for device 1
+  [PASS] SEARCH UNSEEN
+  [PASS] APPEND returns APPENDUID
+  [PASS] UID MOVE to Trash returns COPYUID and EXPUNGE
+  [PASS] UID STORE \Deleted + UID EXPUNGE deletes permanently
+  [PASS] unknown command -> BAD
+  [PASS] LOGOUT -> BYE + OK
+
+=== 11. Several clients at the same time ===
+  [PASS] 20 simultaneous SMTP sessions all delivered
+  [PASS] every message got its own UID (file lock)
+  [PASS] 5 client programs at once (two as the same user)
+  [PASS] client connects through the network address 192.0.2.2 (not only 127.0.0.1)
+
+=== 11. Malformed requests and interrupted connections ===
+  [PASS] SMTP: wrong order / missing auth / junk answered with error codes
+  [PASS] SMTP: cannot send as someone else (553)
+  [PASS] SMTP: no relaying to other domains (550)
+  [PASS] client disconnecting mid-message: nothing half-delivered
+  [PASS] server logs the interrupted message
+  [PASS] 2 MB single line is refused and the connection closed
+  [PASS] POP3: binary junk and commands before login get -ERR
+  [PASS] IMAP FETCH without SELECT -> BAD
+  [PASS] IMAP empty line -> BAD
+  [PASS] server still serving after all of that
+
+=== 11. Timeouts ===
+  [PASS] idle client disconnected after the timeout (3.0s)
+  [PASS] server logs the timeout
+  [PASS] unreachable server address: client gives up in 0.0s with a message
+  [PASS] server stops answering: client times out after 32s instead of hanging
+  [PASS] no server running: 'connection refused' explained
+
+=== 5. Client exit and Ctrl-C ===
+  [PASS] menu: Sign out then Exit
+  [PASS] Ctrl-C at the menu: signs out and exits cleanly (exit code 0)
+  [PASS] Ctrl-C while writing: compose closes, draft kept, program continues
+  [PASS] end of input mid-compose: draft kept, clean exit
+  [PASS] server shows clean client disconnects
+
+=== 5. Server crash, client reconnection, sending while the server is down ===
+  [PASS] client notices the server is gone and explains it
+  [PASS] opening a folder while the server is down fails gracefully
+  [PASS] send while server is down: not sent, explained, nothing lost
+  [PASS] server back: the same client reconnects by itself
+  [PASS] offline message listed as U (unsent) on this computer
+  [PASS] it can be sent once the server is back; local copy removed
+
+=== 5. Graceful server shutdown ===
+  [PASS] a second server on the same data is refused
+  [PASS] 'mailserver stop' from another terminal works (0.2s)
+  [PASS] connected IMAP client is told '* BYE Server is shutting down'
+  [PASS] connected SMTP client gets '421 ... shutting down'
+  [PASS] connected POP3 client gets -ERR, and its DELE is not applied
+  [PASS] server log shows each shutdown step
+  [PASS] pid file removed
+  [PASS] 'stop' with no server running says so
+  [PASS] ports are free again: restart works immediately (SO_REUSEADDR)
+  [PASS] Ctrl-C in the server terminal also shuts down gracefully
+
+==================== 184 of 184 checks passed ====================
