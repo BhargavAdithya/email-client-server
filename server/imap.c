@@ -13,8 +13,12 @@
  * Every client that logs in to the same account sees this one copy of the
  * mailbox, which is what keeps several devices in sync.
  *
- * Non-standard: "XREGISTER user pass" creates a demo account, so the
- * client can offer sign-up.
+ * Non-standard additions (the "X" prefix is how IMAP marks private extensions):
+ *   XREGISTER address password name   create an account (sign-up)
+ *   XCHECK address                    is this address still free?
+ *   XWHOAMI                           address and display name of the signed-in user
+ * A real provider does sign-up on a web page instead; these keep the demo
+ * self-contained.
  */
 #include "server.h"
 
@@ -25,7 +29,7 @@
 #include <ctype.h>
 
 #define MAX_APPEND (30 * 1024 * 1024)
-#define CAPS "IMAP4rev1 LITERAL+ UIDPLUS MOVE SPECIAL-USE XREGISTER"
+#define CAPS "IMAP4rev1 LITERAL+ UIDPLUS MOVE SPECIAL-USE XREGISTER XCHECK XWHOAMI"
 
 typedef struct {
     conn_t c;
@@ -34,6 +38,7 @@ typedef struct {
     char folder[16];
     unsigned *uids;
     int n;
+    char did[200];   /* commands used in this session, for the disconnect log line */
 } imap_t;
 
 static void reload(imap_t *s) {
@@ -171,6 +176,7 @@ static void fetch_one(imap_t *s, int i, const char *it, int uidcmd) {
         fl |= F_SEEN;
         store_set_flags(s->user, s->folder, uid, fl);
         want_flags = 1;
+        log_line("[%s] %s opened message UID %u in %s (now marked read)", s->c.tag, s->user, uid, s->folder);
     }
 
     sb_init(&out);
@@ -207,41 +213,77 @@ static void fetch_one(imap_t *s, int i, const char *it, int uidcmd) {
 }
 
 static void cmd_login(imap_t *s, const char *tag, char *p) {
-    char u[64], pw[128];
-    if (!get_astring(&p, u, sizeof u) || !get_astring(&p, pw, sizeof pw)) {
+    char login[300], pw[128], u[64];
+    if (!get_astring(&p, login, sizeof login) || !get_astring(&p, pw, sizeof pw)) {
         conn_printf(&s->c, "%s BAD Syntax: LOGIN user password\r\n", tag);
         return;
     }
-    str_lower(u);
-    if (user_check(u, pw)) {
+    if (account_check(login, pw, u, sizeof u)) {
         snprintf(s->user, sizeof s->user, "%s", u);
         s->authed = 1;
         s->selected = 0;
+        log_line("[%s] User %s@%s authenticated", s->c.tag, u, g_domain);
         conn_printf(&s->c, "%s OK LOGIN completed\r\n", tag);
     } else {
+        log_line("[%s] Authentication failed for '%s'", s->c.tag, login);
+        auth_failed_delay();
         conn_printf(&s->c, "%s NO [AUTHENTICATIONFAILED] Invalid username or password\r\n", tag);
     }
 }
 
+/* XREGISTER "alice@inlook.test" "password" "Alice Smith" */
 static void cmd_register(imap_t *s, const char *tag, char *p) {
-    char u[64], pw[128];
+    char login[300], pw[128], name[128] = "", u[64];
+    const char *why = "Invalid password";
     int r;
-    if (!get_astring(&p, u, sizeof u) || !get_astring(&p, pw, sizeof pw)) {
-        conn_printf(&s->c, "%s BAD Syntax: XREGISTER user password\r\n", tag);
+    if (!get_astring(&p, login, sizeof login) || !get_astring(&p, pw, sizeof pw)) {
+        conn_printf(&s->c, "%s BAD Syntax: XREGISTER address password name\r\n", tag);
         return;
     }
-    str_lower(u);
-    r = user_add(u, pw);
+    if (!get_astring(&p, name, sizeof name)) name[0] = '\0';
+    if (!account_user(login, u, sizeof u)) {
+        conn_printf(&s->c, "%s NO [CANNOT] Invalid address: use name@%s\r\n", tag, g_domain);
+        return;
+    }
+    if (!name[0]) snprintf(name, sizeof name, "%s", u);
+    if (!valid_password(pw, &why) || !valid_display_name(name, &why)) {
+        conn_printf(&s->c, "%s NO [CANNOT] %s\r\n", tag, why);
+        return;
+    }
+    r = account_add(u, pw, name);
     if (r == 0) {
-        log_line("[%s] new account %s@%s", s->c.tag, u, g_domain);
+        log_line("[%s] New account created: %s@%s (%s)", s->c.tag, u, g_domain, name);
         conn_printf(&s->c, "%s OK XREGISTER completed, account created\r\n", tag);
     } else if (r == 1) {
-        conn_printf(&s->c, "%s NO [ALREADYEXISTS] That username is already taken\r\n", tag);
+        conn_printf(&s->c, "%s NO [ALREADYEXISTS] That address is already registered\r\n", tag);
     } else if (r == 2) {
-        conn_printf(&s->c, "%s NO Invalid username or password\r\n", tag);
+        conn_printf(&s->c, "%s NO [CANNOT] Invalid address, password or name\r\n", tag);
     } else {
+        log_error("[%s] Could not save the new account %s", s->c.tag, u);
         conn_printf(&s->c, "%s NO [SERVERBUG] Could not save account\r\n", tag);
     }
+}
+
+/* XCHECK "alice@inlook.test" - lets the sign-up form say at once whether an
+ * address is free, before the user chooses a password. */
+static void cmd_check(imap_t *s, const char *tag, char *p) {
+    char login[300], u[64];
+    if (!get_astring(&p, login, sizeof login)) conn_printf(&s->c, "%s BAD Syntax: XCHECK address\r\n", tag);
+    else if (!account_user(login, u, sizeof u)) conn_printf(&s->c, "%s NO [CANNOT] Invalid address: use name@%s\r\n", tag, g_domain);
+    else if (account_exists(u)) conn_printf(&s->c, "%s NO [ALREADYEXISTS] That address is already registered\r\n", tag);
+    else conn_printf(&s->c, "%s OK Address is available\r\n", tag);
+}
+
+static void cmd_whoami(imap_t *s, const char *tag) {
+    char name[128];
+    sbuf b;
+    account_name(s->user, name, sizeof name);
+    sb_init(&b);
+    sb_printf(&b, "* XWHOAMI \"%s@%s\" \"", s->user, g_domain);
+    sb_puts(&b, name); /* names never contain quotes or backslashes (validate.c) */
+    sb_puts(&b, "\"\r\n");
+    conn_printf(&s->c, "%s%s OK XWHOAMI completed\r\n", b.data, tag);
+    sb_free(&b);
 }
 
 static int pat_match(const char *pat, const char *name) {
@@ -351,6 +393,9 @@ static int cmd_append(imap_t *s, const char *tag, char *p, sbuf *line) {
     if (!f) conn_printf(&s->c, "%s NO [TRYCREATE] Mailbox does not exist\r\n", tag);
     else if (store_add(s->user, f, buf, n, fl, &uid) != 0) conn_printf(&s->c, "%s NO Could not store message\r\n", tag);
     else {
+        char desc[400];
+        describe_message(buf, n, desc, sizeof desc);
+        log_line("[%s] Stored a message in %s's %s folder (UID %u, %s)", s->c.tag, s->user, f, uid, desc);
         conn_printf(&s->c, "%s OK [APPENDUID %u %u] APPEND completed\r\n", tag, store_uidvalidity(s->user, f), uid);
         if (s->selected && !strcmp(s->folder, f)) reload(s);
     }
@@ -395,6 +440,12 @@ static void cmd_store(imap_t *s, const char *tag, char *p, int uid) {
         return;
     }
     fl = flags_parse(p);
+    {
+        char fs[160];
+        flags_str(fl, fs, sizeof fs);
+        log_line("[%s] %s changed flags in %s: %s%s on %s", s->c.tag, s->user, s->folder, mode == 1 ? "+" : mode == -1 ? "-" : "=",
+                 fs[0] ? fs : "(none)", set);
+    }
     for (i = 0; i < s->n; i++) {
         unsigned v = uid ? s->uids[i] : (unsigned)(i + 1);
         int cur, nw;
@@ -456,6 +507,13 @@ static void cmd_expunge(imap_t *s, const char *tag, int silent, const char *uids
         }
     }
     reload(s);
+    if (out.len) {
+        int k = 0;
+        const char *q;
+        for (q = out.data; (q = strstr(q, "EXPUNGE")) != NULL; q++) k++;
+        log_line("[%s] Permanently deleted %d message(s) from %s's %s folder (files removed from disk)", s->c.tag, k,
+                 s->user, s->folder);
+    }
     if (!silent && out.len) conn_printf(&s->c, "%s", out.data);
     if (tag) conn_printf(&s->c, "%s OK %sEXPUNGE completed\r\n", tag, uidset ? "UID " : "");
     sb_free(&out);
@@ -501,7 +559,10 @@ static void cmd_copy(imap_t *s, const char *tag, char *p, int uid, int move) {
         hit[i] = 1;
         nhit++;
     }
+    if (nhit && !fail)
+        log_line("[%s] %s %s %d message(s) from %s to %s", s->c.tag, s->user, move ? "moved" : "copied", nhit, s->folder, dst);
     if (fail) {
+        log_error("[%s] Could not %s messages of %s from %s to %s", s->c.tag, move ? "move" : "copy", s->user, s->folder, dst);
         conn_printf(&s->c, "%s NO Could not %s all messages\r\n", tag, move ? "move" : "copy");
     } else if (!nhit) {
         conn_printf(&s->c, "%s OK %s%s completed, no messages matched\r\n", tag, uid ? "UID " : "", cmd);
@@ -569,15 +630,16 @@ void handle_imap(int fd, const char *peer) {
     imap_t s;
     sbuf line;
     char tagbuf[96];
+    int clean = 0;
 
     memset(&s, 0, sizeof s);
     snprintf(tagbuf, sizeof tagbuf, "IMAP %s", peer);
     conn_init(&s.c, fd, tagbuf, 1);
     sb_init(&line);
-    log_line("[%s] connection opened", tagbuf);
+    log_line("[%s] Client connected", tagbuf);
     conn_printf(&s.c, "* OK [CAPABILITY " CAPS "] %s Inlook IMAP4rev1 server ready\r\n", g_domain);
 
-    while (conn_getline(&s.c, &line) >= 0) {
+    while (conn_next_command(&s.c, &line, IDLE_TIMEOUT) >= 0) {
         char tag[64], cmd[32], *p = line.data;
         int uid = 0;
         if (!get_astring(&p, tag, sizeof tag) || !tag[0]) {
@@ -598,6 +660,8 @@ void handle_imap(int fd, const char *peer) {
             upper(cmd);
         }
         while (*p == ' ') p++;
+        if (strlen(s.did) + strlen(cmd) + 6 < sizeof s.did && !strstr(s.did, cmd)) /* remember each command once */
+            snprintf(s.did + strlen(s.did), sizeof s.did - strlen(s.did), "%s%s%s", s.did[0] ? " " : "", uid ? "UID " : "", cmd);
 
         if (!strcmp(cmd, "CAPABILITY"))
             conn_printf(&s.c, "* CAPABILITY " CAPS "\r\n%s OK CAPABILITY completed\r\n", tag);
@@ -605,10 +669,13 @@ void handle_imap(int fd, const char *peer) {
             conn_printf(&s.c, "%s OK NOOP completed\r\n", tag);
         else if (!strcmp(cmd, "LOGOUT")) {
             conn_printf(&s.c, "* BYE Inlook IMAP server logging out\r\n%s OK LOGOUT completed\r\n", tag);
+            clean = 1;
             break;
         } else if (!strcmp(cmd, "LOGIN")) cmd_login(&s, tag, p);
         else if (!strcmp(cmd, "XREGISTER")) cmd_register(&s, tag, p);
+        else if (!strcmp(cmd, "XCHECK")) cmd_check(&s, tag, p);
         else if (!s.authed) conn_printf(&s.c, "%s NO Please LOGIN first\r\n", tag);
+        else if (!strcmp(cmd, "XWHOAMI")) cmd_whoami(&s, tag);
         else if (!strcmp(cmd, "LIST") || !strcmp(cmd, "LSUB")) cmd_list(&s, tag, cmd, p);
         else if (!strcmp(cmd, "SELECT") || !strcmp(cmd, "EXAMINE")) cmd_select(&s, tag, cmd, p);
         else if (!strcmp(cmd, "STATUS")) cmd_status(&s, tag, p);
@@ -629,7 +696,17 @@ void handle_imap(int fd, const char *peer) {
             conn_printf(&s.c, "%s OK CLOSE completed\r\n", tag);
         } else conn_printf(&s.c, "%s BAD Unknown command %s\r\n", tag, cmd);
     }
-    log_line("[%s] connection closed", tagbuf);
+    /* RFC 3501 7.1.5: the server says BYE before it closes the connection */
+    if (!clean) {
+        if (s.c.err == CONN_STOPPED) conn_printf(&s.c, "* BYE Server is shutting down\r\n");
+        else if (s.c.err == CONN_TIMEOUT) conn_printf(&s.c, "* BYE Autologout; idle for too long\r\n");
+        else if (s.c.err == CONN_TOOLONG) conn_printf(&s.c, "* BYE Line too long\r\n");
+    }
+    {
+        char extra[260];
+        snprintf(extra, sizeof extra, " (commands used: %s)", s.did[0] ? s.did : "none");
+        log_disconnect(tagbuf, clean, s.c.err, extra);
+    }
     free(s.uids);
     sb_free(&line);
 }

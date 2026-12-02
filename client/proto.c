@@ -12,6 +12,25 @@ static void make_tag(char *tag, size_t n, const char *proto, int port) {
     snprintf(tag, n, "%s %s:%d", proto, g_server, port);
 }
 
+/* Explain why a connection ended in the middle of an operation: the server
+ * crashed or was stopped (closed / BYE), the network failed, or no answer came. */
+static void lost(const conn_t *c, const char *bye, char *err, size_t en) {
+    if (bye && *bye) snprintf(err, en, "The connection to the mail server was lost (the server said: %s).", bye);
+    else snprintf(err, en, "The connection to the mail server was lost (%s).",
+                  c->err == CONN_CLOSED ? "the server closed it - it may have stopped or crashed" : conn_err_text(c->err));
+}
+
+/* A broken IMAP connection is closed at once, so nothing waits on it again
+ * (for example the LOGOUT that normally ends a session). */
+static void imap_drop(imap_c *m) {
+    if (m->c.fd >= 0) close(m->c.fd);
+    m->c.fd = -1;
+}
+
+static void no_connect(const char *proto, int port, const char *why, char *err, size_t en) {
+    snprintf(err, en, "Cannot connect to the mail server %s:%d for %s (%s)", g_server, port, proto, why);
+}
+
 /* ===================== IMAP ===================== */
 
 void imap_quote(sbuf *b, const char *s) {
@@ -25,20 +44,24 @@ void imap_quote(sbuf *b, const char *s) {
 
 int imap_connect(imap_c *m, char *err, size_t en) {
     char tag[320];
+    char why[200];
     sbuf l;
-    int fd = tcp_connect(g_server, g_imap_port);
+    int fd = tcp_connect(g_server, g_imap_port, why, sizeof why);
     m->c.fd = -1;
+    m->bye[0] = '\0';
     if (fd < 0) {
-        snprintf(err, en, "Cannot connect to IMAP server %s:%d", g_server, g_imap_port);
+        no_connect("IMAP", g_imap_port, why, err, en);
         return -1;
     }
-    set_timeouts(fd, 60);
+    set_timeouts(fd, 30); /* no reply within 30 s = the server is gone */
     make_tag(tag, sizeof tag, "IMAP", g_imap_port);
     conn_init(&m->c, fd, tag, 0);
     m->tagn = 0;
     sb_init(&l);
     if (conn_getline(&m->c, &l) < 0 || strncmp(l.data, "* OK", 4) != 0) {
-        snprintf(err, en, "Unexpected IMAP greeting from %s:%d", g_server, g_imap_port);
+        if (m->c.err) lost(&m->c, NULL, err, en);
+        else if (!strncmp(l.data, "* BYE ", 6)) snprintf(err, en, "%s", l.data + 6);
+        else snprintf(err, en, "Unexpected IMAP greeting from %s:%d", g_server, g_imap_port);
         sb_free(&l);
         close(fd);
         m->c.fd = -1;
@@ -72,9 +95,11 @@ static int imap_wait(imap_c *m, const char *tag, imap_cb cb, void *ctx, char *er
     sb_init(&rest);
     for (;;) {
         if (conn_getline(&m->c, &line) < 0) {
-            snprintf(err, en, "Connection to IMAP server lost");
+            lost(&m->c, m->bye, err, en);
+            imap_drop(m);
             break;
         }
+        if (!strncmp(line.data, "* BYE ", 6)) snprintf(m->bye, sizeof m->bye, "%s", line.data + 6);
         if (!strncmp(line.data, tag, tl) && line.data[tl] == ' ') {
             const char *st = line.data + tl + 1;
             if (!strncmp(st, "OK", 2)) {
@@ -94,13 +119,15 @@ static int imap_wait(imap_c *m, const char *tag, imap_cb cb, void *ctx, char *er
             char *ob = strrchr(line.data, '{');
             if (ob) {
                 if (read_literal(m, &lit, strtoul(ob + 1, NULL, 10)) < 0) {
-                    snprintf(err, en, "Connection to IMAP server lost");
+                    lost(&m->c, NULL, err, en);
+        imap_drop(m);
                     break;
                 }
                 /* the rest of this response line (normally just ")") */
                 for (;;) {
                     if (conn_getline(&m->c, &rest) < 0) {
-                        snprintf(err, en, "Connection to IMAP server lost");
+                        lost(&m->c, NULL, err, en);
+        imap_drop(m);
                         goto done;
                     }
                     if (rest.len > 2 && rest.data[rest.len - 1] == '}' && (ob = strrchr(rest.data, '{')) != NULL) {
@@ -140,7 +167,8 @@ int imap_cmd(imap_c *m, imap_cb cb, void *ctx, char *err, size_t en, const char 
     rc = conn_printf(&m->c, "%s %s\r\n", tag, cmd.data);
     sb_free(&cmd);
     if (rc < 0) {
-        snprintf(err, en, "Connection to IMAP server lost");
+        lost(&m->c, NULL, err, en);
+        imap_drop(m);
         return -1;
     }
     return imap_wait(m, tag, cb, ctx, err, en);
@@ -163,12 +191,14 @@ int imap_append(imap_c *m, const char *folder, const char *flags, const char *da
     sbuf l;
     snprintf(tag, sizeof tag, "A%03d", ++m->tagn);
     if (conn_printf(&m->c, "%s APPEND %s (%s) {%zu}\r\n", tag, folder, flags, len) < 0) {
-        snprintf(err, en, "Connection to IMAP server lost");
+        lost(&m->c, NULL, err, en);
+        imap_drop(m);
         return -1;
     }
     sb_init(&l);
     if (conn_getline(&m->c, &l) < 0) {
-        snprintf(err, en, "Connection to IMAP server lost");
+        lost(&m->c, NULL, err, en);
+        imap_drop(m);
         sb_free(&l);
         return -1;
     }
@@ -179,7 +209,8 @@ int imap_append(imap_c *m, const char *folder, const char *flags, const char *da
     }
     sb_free(&l);
     if (conn_send(&m->c, data, len) < 0 || conn_send(&m->c, "\r\n", 2) < 0) {
-        snprintf(err, en, "Connection to IMAP server lost");
+        lost(&m->c, NULL, err, en);
+        imap_drop(m);
         return -1;
     }
     snprintf(msg, sizeof msg, "<literal: %zu bytes>", len);
@@ -201,7 +232,7 @@ void imap_logout(imap_c *m) {
 static int smtp_reply(conn_t *c, sbuf *l, char *last, size_t ln) {
     for (;;) {
         if (conn_getline(c, l) < 0) {
-            snprintf(last, ln, "Connection to SMTP server lost");
+            lost(c, NULL, last, ln);
             return -1;
         }
         if (l->len < 4 || l->data[3] != '-') {
@@ -213,7 +244,7 @@ static int smtp_reply(conn_t *c, sbuf *l, char *last, size_t ln) {
 
 int smtp_send(const char *user, const char *pass, const char *from, char rcpts[][256], int nr,
               const char *msg, size_t len, char *err, size_t en) {
-    char tag[320], hn[256], last[512] = "", scratch[512];
+    char tag[320], hn[256], last[512] = "", scratch[512], why[200];
     unsigned char cred[300];
     size_t ul = strlen(user), pl = strlen(pass);
     sbuf l, d;
@@ -221,12 +252,12 @@ int smtp_send(const char *user, const char *pass, const char *from, char rcpts[]
     int fd, i, code, ok = -1;
     char *b64;
 
-    fd = tcp_connect(g_server, g_smtp_port);
+    fd = tcp_connect(g_server, g_smtp_port, why, sizeof why);
     if (fd < 0) {
-        snprintf(err, en, "Cannot connect to SMTP server %s:%d", g_server, g_smtp_port);
+        no_connect("SMTP", g_smtp_port, why, err, en);
         return -1;
     }
-    set_timeouts(fd, 120);
+    set_timeouts(fd, 60); /* sending a large message may take a while */
     make_tag(tag, sizeof tag, "SMTP", g_smtp_port);
     conn_init(&c, fd, tag, 0);
     sb_init(&l);
@@ -265,7 +296,7 @@ int smtp_send(const char *user, const char *pass, const char *from, char rcpts[]
     dot_stuff(&d, msg, len);
     sb_puts(&d, ".\r\n");
     if (conn_send(&c, d.data, d.len) < 0) {
-        snprintf(last, sizeof last, "Connection lost while sending message data");
+        lost(&c, NULL, last, sizeof last);
         goto done;
     }
     snprintf(scratch, sizeof scratch, "<message data: %zu bytes>", len);
@@ -288,7 +319,7 @@ done:
 
 static int pop_ok(conn_t *c, sbuf *l, char *err, size_t en) {
     if (conn_getline(c, l) < 0) {
-        snprintf(err, en, "Connection to POP3 server lost");
+        lost(c, NULL, err, en);
         return 0;
     }
     if (strncmp(l->data, "+OK", 3) != 0) {
@@ -304,7 +335,7 @@ static int pop_ok(conn_t *c, sbuf *l, char *err, size_t en) {
  */
 int pop3_download(const char *user, const char *pass, const char *dir, int keep,
                   int *downloaded, int *deleted, int *total, char *err, size_t en) {
-    char tag[320];
+    char tag[320], why[200];
     int fd, i, n = 0, cap = 0, ok = -1;
     int *nums = NULL;
     char (*ids)[80] = NULL;
@@ -312,12 +343,12 @@ int pop3_download(const char *user, const char *pass, const char *dir, int keep,
     sbuf l, msg;
 
     *downloaded = *deleted = *total = 0;
-    fd = tcp_connect(g_server, g_pop3_port);
+    fd = tcp_connect(g_server, g_pop3_port, why, sizeof why);
     if (fd < 0) {
-        snprintf(err, en, "Cannot connect to POP3 server %s:%d", g_server, g_pop3_port);
+        no_connect("POP3", g_pop3_port, why, err, en);
         return -1;
     }
-    set_timeouts(fd, 120);
+    set_timeouts(fd, 60);
     make_tag(tag, sizeof tag, "POP3", g_pop3_port);
     conn_init(&c, fd, tag, 0);
     sb_init(&l);
@@ -334,7 +365,7 @@ int pop3_download(const char *user, const char *pass, const char *dir, int keep,
         int num;
         char id[80];
         if (conn_getline(&c, &l) < 0) {
-            snprintf(err, en, "Connection to POP3 server lost");
+            lost(&c, NULL, err, en);
             goto done;
         }
         if (!strcmp(l.data, ".")) break;
@@ -380,7 +411,7 @@ int pop3_download(const char *user, const char *pass, const char *dir, int keep,
                 size_t pl;
                 if (conn_getline(&c, &l) < 0) {
                     c.quiet = 0;
-                    snprintf(err, en, "Connection to POP3 server lost");
+                    lost(&c, NULL, err, en);
                     goto done;
                 }
                 if (!strcmp(l.data, ".")) break;

@@ -229,23 +229,6 @@ int write_file_atomic(const char *path, const void *data, size_t len) {
 
 /* ---------- misc ---------- */
 
-int g_log_enabled = 1;
-
-void log_line(const char *fmt, ...) {
-    char ts[32], msg[1200];
-    time_t t = time(NULL);
-    struct tm tm;
-    va_list ap;
-    if (!g_log_enabled) return;
-    localtime_r(&t, &tm);
-    strftime(ts, sizeof ts, "%H:%M:%S", &tm);
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof msg, fmt, ap);
-    va_end(ap);
-    printf("%s %s\n", ts, msg);
-    fflush(stdout);
-}
-
 void random_hex(char *out, size_t nbytes) {
     unsigned char buf[64];
     size_t i;
@@ -270,18 +253,18 @@ void rfc5322_date(char *buf, size_t n) {
     strftime(buf, n, "%a, %d %b %Y %H:%M:%S %z", &tm);
 }
 
-/* 1-31 chars: lowercase letters, digits, '.', '_', '-'; must start with letter/digit. */
-int valid_username(const char *s) {
-    size_t i, n = strlen(s);
-    if (n == 0 || n > 31) return 0;
-    if (!islower((unsigned char)s[0]) && !isdigit((unsigned char)s[0])) return 0;
-    for (i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (!(islower(c) || isdigit(c) || c == '.' || c == '_' || c == '-')) return 0;
-    }
-    return 1;
-}
-
 void str_lower(char *s) {
     for (; *s; s++) *s = (char)tolower((unsigned char)*s);
+}
+
+char *split_verb(char *line, char **arg) {
+    char *a = strchr(line, ' ');
+    if (a) {
+        *a++ = '\0';
+        while (*a == ' ') a++;
+    } else {
+        a = line + strlen(line);
+    }
+    *arg = a;
+    return line;
 }

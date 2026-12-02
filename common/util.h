@@ -4,6 +4,8 @@
 
 #include <stddef.h>
 #include <stdarg.h>
+#include "log.h"
+#include "validate.h"
 
 /* Growable byte buffer, always NUL-terminated. */
 typedef struct {
@@ -32,11 +34,13 @@ int mkdir_p(const char *path);
 char *read_file(const char *path, size_t *len);
 int write_file_atomic(const char *path, const void *data, size_t len);
 
-extern int g_log_enabled;   /* 0 = log_line() prints nothing */
-void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void random_hex(char *out, size_t nbytes);   /* out needs 2*nbytes+1 */
 void rfc5322_date(char *buf, size_t n);
-int valid_username(const char *s);
 void str_lower(char *s);
+
+/* Split a protocol command line in place: "MAIL FROM:<a>" -> verb "MAIL",
+ * *arg = "FROM:<a>" (leading spaces skipped; "" when there is no argument).
+ * Used by the SMTP and POP3 servers. */
+char *split_verb(char *line, char **arg);
 
 #endif

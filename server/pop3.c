@@ -1,6 +1,17 @@
 /*
  * POP3 server (RFC 1939) over the user's INBOX.
- * Messages marked with DELE are removed from the server only on QUIT.
+ *
+ * POP3 is the "download and take home" protocol. It knows only one folder
+ * (the Inbox) and a session has three states:
+ *
+ *   AUTHORIZATION   USER alice@inlook.test / PASS secret
+ *   TRANSACTION     STAT, LIST, UIDL (list), RETR n (download), DELE n (mark),
+ *                   RSET (unmark all), NOOP
+ *   UPDATE          QUIT - only now are the DELE-marked messages really removed.
+ *
+ * If the connection breaks before QUIT, nothing is deleted, so an
+ * interrupted download never loses mail. While a session is open the Inbox is
+ * locked against other POP3 sessions, so two downloads cannot interfere.
  */
 #include "server.h"
 
@@ -12,16 +23,17 @@
 #include <fcntl.h>
 #include <sys/file.h>
 
+/* "3" -> index 2, if message 3 exists and is not marked deleted */
 static int msg_index(const char *arg, int n, const int *del) {
-    int i = atoi(arg);
-    if (i < 1 || i > n || del[i - 1]) return -1;
-    return i - 1;
+    long i;
+    if (!parse_int(arg, 1, n, &i) || del[i - 1]) return -1;
+    return (int)i - 1;
 }
 
 void handle_pop3(int fd, const char *peer) {
     conn_t c;
-    char tag[96], user[64] = "";
-    int authed = 0, lockfd = -1, n = 0, i;
+    char tag[96], login[300] = "", user[64] = "", extra[160] = "";
+    int authed = 0, lockfd = -1, n = 0, i, clean = 0;
     unsigned *uids = NULL, uv = 0;
     long *sizes = NULL;
     int *del = NULL;
@@ -30,30 +42,25 @@ void handle_pop3(int fd, const char *peer) {
     snprintf(tag, sizeof tag, "POP3 %s", peer);
     conn_init(&c, fd, tag, 1);
     sb_init(&line);
-    log_line("[%s] connection opened", tag);
+    log_line("[%s] Client connected", tag);
     conn_printf(&c, "+OK Inlook POP3 server ready\r\n");
 
-    while (conn_getline(&c, &line) >= 0) {
-        char *verb = line.data, *arg = strchr(verb, ' ');
-        if (arg) {
-            *arg++ = '\0';
-            while (*arg == ' ') arg++;
-        } else {
-            arg = verb + strlen(verb);
-        }
+    while (conn_next_command(&c, &line, IDLE_TIMEOUT) >= 0) {
+        char *arg, *verb = split_verb(line.data, &arg);
 
         if (!strcasecmp(verb, "CAPA")) {
             conn_printf(&c, "+OK Capability list follows\r\nUSER\r\nUIDL\r\n.\r\n");
         } else if (!strcasecmp(verb, "QUIT")) {
-            if (authed) {
+            if (authed) { /* UPDATE state: commit the deletions */
                 int d = 0;
                 for (i = 0; i < n; i++)
                     if (del[i] && store_delete(user, "INBOX", uids[i]) == 0) d++;
-                if (d) log_line("[%s] removed %d message(s) from %s's server INBOX", tag, d, user);
+                if (d) log_line("[%s] Removed %d message(s) from %s's INBOX on the server (DELE + QUIT)", tag, d, user);
                 conn_printf(&c, "+OK Inlook POP3 server signing off (%d message(s) deleted)\r\n", d);
             } else {
                 conn_printf(&c, "+OK Bye\r\n");
             }
+            clean = 1;
             break;
         } else if (!authed) {
             if (!strcasecmp(verb, "USER")) {
@@ -61,19 +68,20 @@ void handle_pop3(int fd, const char *peer) {
                     conn_printf(&c, "-ERR Syntax: USER name\r\n");
                     continue;
                 }
-                snprintf(user, sizeof user, "%s", arg);
-                str_lower(user);
+                snprintf(login, sizeof login, "%s", arg);
                 conn_printf(&c, "+OK Send PASS\r\n");
             } else if (!strcasecmp(verb, "PASS")) {
                 char lp[800];
                 long total = 0;
-                if (!user[0]) {
+                if (!login[0]) {
                     conn_printf(&c, "-ERR Send USER first\r\n");
                     continue;
                 }
-                if (!user_check(user, arg)) {
+                if (!account_check(login, arg, user, sizeof user)) {
+                    log_line("[%s] Authentication failed for '%s'", tag, login);
+                    auth_failed_delay();
                     conn_printf(&c, "-ERR [AUTH] Invalid username or password\r\n");
-                    user[0] = '\0';
+                    login[0] = '\0';
                     continue;
                 }
                 /* RFC 1939: lock the maildrop for the session */
@@ -82,6 +90,7 @@ void handle_pop3(int fd, const char *peer) {
                 strncat(lp, "/.pop3.lock", sizeof lp - strlen(lp) - 1);
                 lockfd = open(lp, O_RDWR | O_CREAT, 0600);
                 if (lockfd < 0 || flock(lockfd, LOCK_EX | LOCK_NB) != 0) {
+                    log_line("[%s] %s@%s signed in, but another POP3 session holds the Inbox lock", tag, user, g_domain);
                     conn_printf(&c, "-ERR [IN-USE] Maildrop is locked by another POP3 session\r\n");
                     if (lockfd >= 0) close(lockfd);
                     lockfd = -1;
@@ -96,6 +105,7 @@ void handle_pop3(int fd, const char *peer) {
                 }
                 uv = store_uidvalidity(user, "INBOX");
                 authed = 1;
+                log_line("[%s] User %s@%s authenticated (POP3, %d message(s) in INBOX)", tag, user, g_domain, n);
                 conn_printf(&c, "+OK Maildrop locked and ready, %d message(s) (%ld octets)\r\n", n, total);
             } else {
                 conn_printf(&c, "-ERR Command not valid before login\r\n");
@@ -132,7 +142,7 @@ void handle_pop3(int fd, const char *peer) {
         } else if (!strcasecmp(verb, "RETR")) {
             int k = msg_index(arg, n, del);
             size_t len;
-            char *data, msg[96];
+            char *data, desc[400];
             sbuf out;
             if (k < 0 || !(data = store_read(user, "INBOX", uids[k], &len))) {
                 conn_printf(&c, "-ERR No such message\r\n");
@@ -140,12 +150,12 @@ void handle_pop3(int fd, const char *peer) {
             }
             conn_printf(&c, "+OK %zu octets\r\n", len);
             sb_init(&out);
-            dot_stuff(&out, data, len);
+            dot_stuff(&out, data, len); /* a line starting with "." gets a second "." */
             sb_puts(&out, ".\r\n");
             conn_send(&c, out.data, out.len);
-            snprintf(msg, sizeof msg, "<message data: %zu bytes>", len);
-            conn_log(&c, 1, msg);
-            conn_log(&c, 1, ".");
+            conn_log(&c, 1, "<message data> .");
+            describe_message(data, len, desc, sizeof desc);
+            log_line("[%s] Sent message %d to %s (RETR): %s", tag, k + 1, user, desc);
             sb_free(&out);
             free(data);
         } else if (!strcasecmp(verb, "DELE")) {
@@ -165,11 +175,19 @@ void handle_pop3(int fd, const char *peer) {
         }
     }
 
+    if (!clean) {
+        int marked = 0;
+        for (i = 0; i < n; i++) marked += del[i];
+        if (marked) snprintf(extra, sizeof extra, " - %d message(s) marked with DELE were kept (no QUIT, RFC 1939)", marked);
+        if (c.err == CONN_STOPPED) conn_printf(&c, "-ERR Server is shutting down; no messages were deleted\r\n");
+        else if (c.err == CONN_TIMEOUT) conn_printf(&c, "-ERR Idle timeout; no messages were deleted\r\n");
+        else if (c.err == CONN_TOOLONG) conn_printf(&c, "-ERR Line too long\r\n");
+    }
     if (lockfd >= 0) {
         flock(lockfd, LOCK_UN);
         close(lockfd);
     }
-    log_line("[%s] connection closed", tag);
+    log_disconnect(tag, clean, c.err, extra);
     free(uids);
     free(sizes);
     free(del);

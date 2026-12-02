@@ -7,6 +7,7 @@
  *   delete (to Trash) / restore                    -> IMAP  UID MOVE (+ $FromSent/$FromDrafts keyword)
  *   delete permanently / empty Trash               -> IMAP  UID STORE \Deleted + UID EXPUNGE
  *   save draft                                     -> IMAP  APPEND Drafts (\Draft), old copy expunged
+ *   (server unreachable)                           -> the draft is written to localmail/<user>/unsent-*.eml
  *   send                                           -> SMTP, then IMAP APPEND Sent, draft removed,
  *                                                     original marked \Answered
  *   download                                       -> POP3 (local copy, see proto.c)
@@ -20,8 +21,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <unistd.h>
-
-#define MAX_RCPT 50
 
 /* ---------- helpers ---------- */
 
@@ -71,7 +70,7 @@ static const char *clean_err(const char *e) {
 static int open_imap(imap_c *m, const creds_t *c, char *err, size_t en) {
     int rc;
     if (imap_connect(m, err, en) != 0) return -1;
-    rc = imap_login(m, c->user, c->pass, err, en);
+    rc = imap_login(m, c->addr, c->pass, err, en);
     if (rc != 1) {
         imap_logout(m);
         if (rc == 0) snprintf(err, en, "The mail server rejected the login");
@@ -118,32 +117,66 @@ static int has_flag(const char *line, const char *flag) {
 
 /* ---------- accounts ---------- */
 
-int mb_login(const char *u, const char *p, char *err, size_t en) {
+static void cb_whoami(void *ctx, const char *line, const char *lit, size_t ll) {
+    creds_t *c = ctx;
+    const char *p;
+    (void)lit;
+    (void)ll;
+    if (strncmp(line, "* XWHOAMI ", 10) != 0) return;
+    p = strchr(line + 10, ' '); /* skip the quoted address */
+    if (p && p[1] == '"') snprintf(c->name, sizeof c->name, "%.*s", (int)strcspn(p + 2, "\""), p + 2);
+}
+
+/* Sign in with the full address, then ask the server for the display name. */
+int mb_login(creds_t *c, char *err, size_t en) {
     imap_c m;
+    char dom[256];
     int rc;
+    if (!split_email(c->addr, c->user, sizeof c->user, dom, sizeof dom)) {
+        snprintf(err, en, "Invalid email address");
+        return 0;
+    }
+    snprintf(c->addr, sizeof c->addr, "%.60s@%.60s", c->user, dom);
     if (imap_connect(&m, err, en) != 0) return -1;
-    rc = imap_login(&m, u, p, err, en);
+    rc = imap_login(&m, c->addr, c->pass, err, en);
+    if (rc == 1) {
+        c->name[0] = '\0';
+        if (imap_cmd(&m, cb_whoami, c, err, en, "XWHOAMI") < 0) rc = -1;
+    }
     imap_logout(&m);
-    if (rc == 0) snprintf(err, en, "Invalid username or password");
+    if (rc == 0) snprintf(err, en, "Incorrect email address or password");
+    if (rc == 1 && !c->name[0]) snprintf(c->name, sizeof c->name, "%s", c->user);
     return rc;
 }
 
-int mb_register(const char *u, const char *p, char *err, size_t en) {
+static int simple_cmd(const char *what, const char *a1, const char *a2, const char *a3, char *err, size_t en) {
     imap_c m;
     sbuf a;
     char e2[512] = "";
     int rc;
     if (imap_connect(&m, err, en) != 0) return -1;
     sb_init(&a);
-    imap_quote(&a, u);
-    sb_puts(&a, " ");
-    imap_quote(&a, p);
-    rc = imap_cmd(&m, NULL, NULL, e2, sizeof e2, "XREGISTER %s", a.data);
+    imap_quote(&a, a1);
+    if (a2) {
+        sb_puts(&a, " ");
+        imap_quote(&a, a2);
+    }
+    if (a3) {
+        sb_puts(&a, " ");
+        imap_quote(&a, a3);
+    }
+    rc = imap_cmd(&m, NULL, NULL, e2, sizeof e2, "%s %s", what, a.data);
     sb_free(&a);
     imap_logout(&m);
     if (rc != 1) snprintf(err, en, "%s", clean_err(e2));
     return rc;
 }
+
+int mb_register(const char *addr, const char *pass, const char *name, char *err, size_t en) {
+    return simple_cmd("XREGISTER", addr, pass, name, err, en);
+}
+
+int mb_check_address(const char *addr, char *err, size_t en) { return simple_cmd("XCHECK", addr, NULL, NULL, err, en); }
 
 /* ---------- folder counters (IMAP STATUS) ---------- */
 
@@ -256,6 +289,7 @@ int mb_list(const creds_t *c, const char *folder, summary_t **out, int *n, char 
                 s = push(&l);
                 fill(s, folder, id, data, len, (long)len);
                 s->seen = 1;
+                s->unsent = !strncmp(id, "unsent-", 7);
                 free(data);
             }
             closedir(d);
@@ -435,16 +469,8 @@ int mb_delete_local(const creds_t *c, const char *id, char *err, size_t en) {
 
 /* ---------- addresses ---------- */
 
-static int valid_email(const char *a) {
-    const char *at = strchr(a, '@'), *p;
-    if (!at || at == a || !at[1] || strchr(at + 1, '@')) return 0;
-    for (p = a; *p; p++)
-        if (!(isalnum((unsigned char)*p) || strchr("@._-+", *p))) return 0;
-    return 1;
-}
-
 /* Parse "a@x, B <b@x>; c@x" into rc[] (deduplicated) and a clean header list. */
-static int add_addrs(const char *in, char rc[][256], int *nr, sbuf *hdr, char *bad, size_t bn) {
+int addr_list_parse(const char *in, char rc[][256], int *nr, int max, sbuf *hdr, char *bad, size_t bn) {
     char buf[4096], *tok, *save, *p;
     if (!in) return 0;
     snprintf(buf, sizeof buf, "%s", in);
@@ -481,8 +507,8 @@ static int add_addrs(const char *in, char rc[][256], int *nr, sbuf *hdr, char *b
         for (i = 0; i < *nr; i++)
             if (!strcmp(rc[i], a)) dup = 1;
         if (dup) continue;
-        if (*nr >= MAX_RCPT) {
-            snprintf(bad, bn, "too many recipients (max %d)", MAX_RCPT);
+        if (*nr >= max) {
+            snprintf(bad, bn, "too many recipients (at most %d)", max);
             return -1;
         }
         snprintf(rc[(*nr)++], 256, "%s", a);
@@ -501,6 +527,7 @@ void draft_free(draft_t *d) {
     int i;
     for (i = 0; i < d->natt; i++) free(d->att[i].data);
     sb_free(&d->body);
+    free(d->orig);
     memset(d, 0, sizeof *d);
 }
 
@@ -537,10 +564,11 @@ static char *build_draft(const creds_t *c, draft_t *d, const char *to, const cha
                          size_t *len) {
     char from[200];
     mime_spec s;
-    snprintf(from, sizeof from, "%s@%s", c->user, g_domain);
+    snprintf(from, sizeof from, "%s", c->addr);
     if (!d->msgid[0]) mime_new_id(d->msgid, sizeof d->msgid); /* stays the same for every save and the send */
     memset(&s, 0, sizeof s);
     s.from = from;
+    s.from_name = c->name;
     s.to = to;
     s.cc = cc;
     s.bcc = bcc;
@@ -591,6 +619,53 @@ int mb_save_draft(const creds_t *c, draft_t *d, char *err, size_t en) {
     return rc;
 }
 
+/* The server cannot be reached: keep the message on this computer instead,
+ * as localmail/<user>/unsent-<date>-<random>.eml. It appears under "Saved on
+ * this computer", where it can be opened and sent once the server is back. */
+int mb_save_local(const creds_t *c, draft_t *d, char *err, size_t en) {
+    char dir[700], path[1000], ts[32], rnd[9];
+    size_t len;
+    char *msg;
+    time_t t = time(NULL);
+    int rc;
+    local_dir(c->user, dir, sizeof dir);
+    if (mkdir_p(dir) != 0) {
+        snprintf(err, en, "Cannot create the folder %s", dir);
+        return -1;
+    }
+    if (!d->local_id[0]) {
+        strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&t));
+        random_hex(rnd, 4);
+        snprintf(d->local_id, sizeof d->local_id, "unsent-%s-%s", ts, rnd);
+    }
+    snprintf(path, sizeof path, "%s/%s.eml", dir, d->local_id);
+    msg = build_draft(c, d, d->to, d->cc, d->bcc, &len);
+    rc = write_file_atomic(path, msg, len);
+    free(msg);
+    if (rc != 0) snprintf(err, en, "Cannot write %s", path);
+    return rc;
+}
+
+/* Cancel editing a draft: put the draft back exactly as it was. If auto-save
+ * already replaced it on the server, the original is stored again and the
+ * edited copy is removed. */
+int mb_restore_original_draft(const creds_t *c, draft_t *d, char *err, size_t en) {
+    imap_c m;
+    unsigned long v, uid = 0;
+    char *p;
+    int rc = -1;
+    if (!d->orig || !strcmp(d->uid, d->orig_uid)) return 0; /* nothing was saved: still the original */
+    if (open_imap(&m, c, err, en) != 0) return -1;
+    if (imap_append(&m, FOLDER_DRAFTS, "\\Seen \\Draft", d->orig, d->orig_len, err, en) == 1) {
+        if ((p = strstr(m.ok, "[APPENDUID ")) != NULL && sscanf(p + 11, "%lu %lu", &v, &uid) != 2) uid = 0;
+        if (d->uid[0]) purge_on(&m, FOLDER_DRAFTS, d->uid);
+        snprintf(d->uid, sizeof d->uid, "%lu", uid);
+        rc = 0;
+    }
+    imap_logout(&m);
+    return rc;
+}
+
 /* Remove the draft's server copy (used by Discard). */
 int mb_discard_draft(const creds_t *c, draft_t *d, char *err, size_t en) {
     int rc = 0;
@@ -624,8 +699,9 @@ int mb_send(const creds_t *c, draft_t *d, int *nrcpt, int *saved, char *err, siz
     sb_init(&to_h);
     sb_init(&cc_h);
     sb_init(&bcc_h);
-    if (add_addrs(d->to, rc, &nr, &to_h, bad, sizeof bad) < 0 || add_addrs(d->cc, rc, &nr, &cc_h, bad, sizeof bad) < 0 ||
-        add_addrs(d->bcc, rc, &nr, &bcc_h, bad, sizeof bad) < 0) {
+    if (addr_list_parse(d->to, rc, &nr, MAX_RCPT, &to_h, bad, sizeof bad) < 0 ||
+        addr_list_parse(d->cc, rc, &nr, MAX_RCPT, &cc_h, bad, sizeof bad) < 0 ||
+        addr_list_parse(d->bcc, rc, &nr, MAX_RCPT, &bcc_h, bad, sizeof bad) < 0) {
         snprintf(err, en, "This address is not valid: %s", bad);
         goto out;
     }
@@ -634,7 +710,7 @@ int mb_send(const creds_t *c, draft_t *d, int *nrcpt, int *saved, char *err, siz
         goto out;
     }
 
-    snprintf(from, sizeof from, "%s@%s", c->user, g_domain);
+    snprintf(from, sizeof from, "%s", c->addr);
     full = build_draft(c, d, to_h.data, cc_h.data, bcc_h.data, &flen);
     wire = malloc(flen + 1);
     if (!wire) {
@@ -644,7 +720,7 @@ int mb_send(const creds_t *c, draft_t *d, int *nrcpt, int *saved, char *err, siz
     memcpy(wire, full, flen + 1);
     wlen = flen;
     strip_bcc(wire, &wlen); /* Bcc recipients get an SMTP RCPT TO only */
-    if (smtp_send(c->user, c->pass, from, rc, nr, wire, wlen, err, en) != 0) goto out;
+    if (smtp_send(c->addr, c->pass, from, rc, nr, wire, wlen, err, en) != 0) goto out;
     *nrcpt = nr;
     ok = 0;
 

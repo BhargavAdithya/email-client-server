@@ -1,7 +1,7 @@
 /*
  * Mail storage on disk (the "server copy"):
  *
- *   <data>/users.txt                       username:password per line
+ *   <data>/users.txt                       accounts (see accounts.c)
  *   <data>/mail/<user>/<Folder>/<uid>.eml  one RFC 5322 message per file
  *   <data>/mail/<user>/<Folder>/<uid>.flags  "\Seen \Deleted" (optional)
  *   <data>/mail/<user>/<Folder>/.uidnext, .uidvalidity
@@ -47,33 +47,6 @@ const char *folder_canon(const char *name) {
     return NULL;
 }
 
-/* ---------- users ---------- */
-
-static int users_lookup(const char *u, const char *pass) {
-    char path[700], line[512];
-    FILE *f;
-    int ok = 0;
-    snprintf(path, sizeof path, "%s/users.txt", g_datadir);
-    f = fopen(path, "r");
-    if (!f) return 0;
-    while (fgets(line, sizeof line, f)) {
-        char *c;
-        line[strcspn(line, "\r\n")] = '\0';
-        c = strchr(line, ':');
-        if (!c) continue;
-        *c = '\0';
-        if (!strcmp(line, u)) {
-            ok = pass ? !strcmp(c + 1, pass) : 1;
-            break;
-        }
-    }
-    fclose(f);
-    return ok;
-}
-
-int user_exists(const char *u) { return valid_username(u) && users_lookup(u, NULL); }
-int user_check(const char *u, const char *p) { return valid_username(u) && users_lookup(u, p); }
-
 static int ensure_folder(const char *u, const char *f) {
     char d[800], p[900];
     folder_dir(u, f, d, sizeof d);
@@ -87,25 +60,8 @@ static int ensure_folder(const char *u, const char *f) {
     return 0;
 }
 
-int user_add(const char *u, const char *p) {
-    char path[700];
-    int fd, rc = 0;
-    if (!valid_username(u) || !p[0] || strlen(p) > 100 || strpbrk(p, "\r\n")) return 2;
-    snprintf(path, sizeof path, "%s/users.txt", g_datadir);
-    fd = open(path, O_RDWR | O_CREAT | O_APPEND, 0600);
-    if (fd < 0) return -1;
-    flock(fd, LOCK_EX);
-    if (users_lookup(u, NULL)) rc = 1;
-    else if (dprintf(fd, "%s:%s\n", u, p) < 0) rc = -1;
-    flock(fd, LOCK_UN);
-    close(fd);
-    if (rc == 0) {
-        ensure_folder(u, "INBOX");
-        ensure_folder(u, "Sent");
-        ensure_folder(u, "Drafts");
-        ensure_folder(u, "Trash");
-    }
-    return rc;
+int store_create_mailbox(const char *u) {
+    return ensure_folder(u, "INBOX") | ensure_folder(u, "Sent") | ensure_folder(u, "Drafts") | ensure_folder(u, "Trash");
 }
 
 /* ---------- messages ---------- */
@@ -288,4 +244,27 @@ int store_copy(const char *u, const char *from, unsigned uid, const char *to, un
     rc = store_add(u, to, data, len, store_get_flags(u, from, uid) & ~F_DELETED, newuid);
     free(data);
     return rc;
+}
+
+/* "12.4 KB, 2 attachment(s): report.pdf, photo.png" - for the server log.
+ * Attachments are found by their filename="..." MIME parameter. */
+void describe_message(const char *data, size_t len, char *out, size_t n) {
+    const char *p = data, *end = data + len;
+    char names[300] = "";
+    int count = 0;
+    size_t o;
+    if (len < 1024) o = (size_t)snprintf(out, n, "%zu bytes", len);
+    else if (len < 1024 * 1024) o = (size_t)snprintf(out, n, "%.1f KB", len / 1024.0);
+    else o = (size_t)snprintf(out, n, "%.1f MB", len / 1048576.0);
+    while (p < end && (p = memmem(p, (size_t)(end - p), "filename=\"", 10)) != NULL) {
+        const char *q;
+        p += 10;
+        q = memchr(p, '"', (size_t)(end - p));
+        if (!q || q - p > 200) break;
+        count++;
+        if (strlen(names) + (size_t)(q - p) + 3 < sizeof names)
+            snprintf(names + strlen(names), sizeof names - strlen(names), "%s%.*s", count > 1 ? ", " : "", (int)(q - p), p);
+        p = q + 1;
+    }
+    if (count && o < n) snprintf(out + o, n - o, ", %d attachment(s): %s", count, names);
 }

@@ -467,7 +467,16 @@ char *mime_build(const mime_spec *s, size_t *outlen) {
     else mime_new_id(id, sizeof id);
 
     clean_header(hv, sizeof hv, s->from);
-    sb_printf(&b, "From: %s\r\n", hv);
+    if (s->from_name && *s->from_name) { /* From: "Alice Smith" <alice@inlook.test> */
+        char nm[200];
+        clean_header(nm, sizeof nm, s->from_name);
+        sb_puts(&b, "From: ");
+        if (is_ascii(nm)) sb_printf(&b, "\"%s\"", nm);
+        else add_encoded_words(&b, nm, 0); /* non-English letters: RFC 2047 */
+        sb_printf(&b, " <%s>\r\n", hv);
+    } else {
+        sb_printf(&b, "From: %s\r\n", hv);
+    }
     clean_header(hv, sizeof hv, s->to);
     sb_printf(&b, "To: %s\r\n", hv);
     if (s->cc && *s->cc) {
