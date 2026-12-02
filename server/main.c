@@ -46,11 +46,16 @@ int g_idle_timeout = 300;
 
 static pid_t g_children[MAX_CLIENTS];
 static int g_nchildren = 0;
-static volatile sig_atomic_t g_signal = 0;
+static volatile sig_atomic_t g_ctrlc = 0;   /* Ctrl-C was pressed (ignored) */
 
 static void on_stop_signal(int sig) {
-    g_signal = sig;
     g_stop_requested = 1;
+}
+
+/* Ctrl-C only sets a flag; the main loop prints a reminder and keeps running. */
+static void on_ctrl_c(int sig) {
+    (void)sig;
+    g_ctrlc = 1;
 }
 
 static void usage(const char *p) {
@@ -235,8 +240,9 @@ int main(int argc, char **argv) {
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_stop_signal;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);       /* "mailserver stop" -> graceful shutdown */
+    sa.sa_handler = on_ctrl_c;
+    sigaction(SIGINT, &sa, NULL);        /* Ctrl-C -> ignored, server keeps running */
     signal(SIGPIPE, SIG_IGN); /* writing to a vanished client must not kill us */
 
     log_line("Inlook mail server starting (domain @%s, data in %s, process %ld)", g_domain, g_datadir, (long)getpid());
@@ -261,6 +267,10 @@ int main(int argc, char **argv) {
         struct timeval tv = {1, 0};
         int mx = 0, r;
         reap_children(1);
+        if (g_ctrlc) {
+            g_ctrlc = 0;
+            log_line("Ctrl-C ignored: the server keeps running. To stop it, run in another terminal:  %s stop", argv[0]);
+        }
         FD_ZERO(&rf);
         for (k = 0; k < 3; k++) {
             FD_SET(ls[k], &rf);
@@ -291,6 +301,7 @@ int main(int argc, char **argv) {
             if (pid == 0) { /* child: serve this one client, then exit */
                 int j;
                 for (j = 0; j < 3; j++) close(ls[j]);
+                signal(SIGINT, SIG_IGN); /* Ctrl-C in the server terminal must not end client sessions */
                 set_timeouts(fd, 60); /* a stalled client cannot block a send/recv for more than 60 s */
                 if (k == 0) handle_smtp(fd, peer);
                 else if (k == 1) handle_pop3(fd, peer);
@@ -309,7 +320,7 @@ int main(int argc, char **argv) {
     }
 
     /* ---------- graceful shutdown ---------- */
-    log_line("Shutdown initiated (%s).", g_signal == SIGINT ? "Ctrl-C pressed" : "stop request received");
+    log_line("Shutdown initiated (stop request received).");
     for (k = 0; k < 3; k++) close(ls[k]);
     log_line("Listening sockets closed: no new connections are accepted.");
     reap_children(0);

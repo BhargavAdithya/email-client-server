@@ -1075,9 +1075,13 @@ def t_graceful_shutdown(env):
     env.start()
     check("ports are free again: restart works immediately (SO_REUSEADDR)", Imap(env).greeting.startswith("* OK"))
     os.killpg(env.server.pid, signal.SIGINT)  # Ctrl-C in the server's terminal
-    env.server.wait(timeout=20)
-    log = env.read_log().split("Shutdown initiated")[-1]
-    check("Ctrl-C in the server terminal also shuts down gracefully", "(Ctrl-C pressed)" in env.read_log() and "Shutdown completed" in log)
+    time.sleep(1.5)
+    im = Imap(env)
+    alive = im.greeting.startswith("* OK")
+    im.close()
+    check("Ctrl-C in the server terminal is ignored; the server keeps running",
+          env.server.poll() is None and alive and "Ctrl-C ignored" in env.read_log())
+    env.stop()
     env.server = None
 
 
