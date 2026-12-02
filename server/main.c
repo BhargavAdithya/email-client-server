@@ -48,7 +48,7 @@ static pid_t g_children[MAX_CLIENTS];
 static int g_nchildren = 0;
 static volatile sig_atomic_t g_ctrlc = 0;   /* Ctrl-C was pressed (ignored) */
 
-static void on_stop_signal(int sig) {
+static void on_stop_signal() {
     g_stop_requested = 1;
 }
 
